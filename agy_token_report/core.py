@@ -1,20 +1,41 @@
+#!/usr/bin/env python3
 """
-Core data extraction and HTML report generation engine for agy-token-report.
+agy_token_report.py — Antigravity CLI Token & Cost Audit Report Generator
+
+Features:
+  - Multilingual i18n support (Instant Chinese / English toggle in UI).
+  - Fleet & Per-Agent TPS (Tokens per Second) & QPM (Queries per Minute) concurrency metrics.
+  - Multi-Agent concurrent fleet tracking (identifies simultaneous subagents vs single agents).
+  - 7-Day x 24-Hour Grid Heatmap with dual Token & Cost row/column totals.
+  - 6 Stacked Bar Charts (Month, Week, Today by day/hour).
+  - Discounted pricing vs Original pricing comparisons.
+  - CLI executable: defaults export to ~/Downloads/agy_token_report.html.
+
+Usage:
+    agy-token-report
+    agy-token-report -o ~/custom_report.html --open
+    python3 scripts/agy_token_report.py
 """
 
 import sqlite3
 import glob
 import os
+import sys
 import json
 import math
+import argparse
+import subprocess
 from datetime import datetime, timedelta
 from collections import defaultdict
 
-# ─────────────────────────── Pricing Constants ───────────────────────────
+# ─────────────────────────── Configuration & Pricing ───────────────────────────
 
-# Official Google Gemini 3.7 Flash API Rates ($ per 1 Token)
+DB_PATTERN = os.path.expanduser("~/.gemini/antigravity-cli/conversations/*.db")
+DEFAULT_OUTPUT_PATH = os.path.expanduser("~/Downloads/agy_token_report.html")
+
+# Official Gemini 3.7 Flash API Rates ($ per 1 Token)
 PRICE_UNCACHED_PER_M = 0.075   # $0.075 / 1M uncached prompt
-PRICE_CACHED_PER_M   = 0.01875 # $0.01875 / 1M cached prompt (75% discount)
+PRICE_CACHED_PER_M   = 0.01875 # $0.01875 / 1M cached prompt (75% off)
 PRICE_OUTPUT_PER_M   = 0.30    # $0.30 / 1M output (thinking + response)
 
 PRICE_UNCACHED = PRICE_UNCACHED_PER_M / 1_000_000
@@ -116,11 +137,8 @@ def get_role_category(role_name):
 
 # ─────────────────────────── Data Extraction & Parsing ───────────────────────────
 
-def extract_all_data(db_pattern=None):
-    if db_pattern is None:
-        db_pattern = os.path.expanduser("~/.gemini/antigravity-cli/conversations/*.db")
-    
-    db_paths = glob.glob(db_pattern)
+def extract_all_data():
+    db_paths = glob.glob(DB_PATTERN)
     steps = []
     conversations = {}
 
@@ -130,6 +148,7 @@ def extract_all_data(db_pattern=None):
             conn = sqlite3.connect(db_path)
             cur = conn.cursor()
 
+            # 1. Extract Role Name from trajectory_metadata_blob table (id='main')
             role_name = "Main Root Session"
             try:
                 cur.execute('SELECT data FROM trajectory_metadata_blob WHERE id="main";')
@@ -145,6 +164,7 @@ def extract_all_data(db_pattern=None):
             except Exception:
                 pass
 
+            # 2. Extract Steps & Timing & Usage Metadata
             cur.execute("SELECT idx, step_type, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx;")
             c_turns = c_uncached = c_cached = c_output = c_thinking = c_response = 0
 
@@ -153,6 +173,7 @@ def extract_all_data(db_pattern=None):
                 if 9 not in top:
                     continue
 
+                # Timestamps: t_start (field 1) and t_end (field 8)
                 t_start = 0.0
                 t_end = 0.0
                 if 1 in top and top[1][0][0] == 2:
@@ -217,24 +238,27 @@ def extract_all_data(db_pattern=None):
 
             conn.close()
         except Exception as e:
-            pass
+            print(f"Warning parsing {db_path}: {e}")
 
     return steps, conversations
 
-# ─────────────────────────── Master Report Generator ───────────────────────────
+# ─────────────────────────── Aggregation & Report Generation ───────────────────────────
 
-def generate_html_report(db_pattern=None, output_path=None):
-    steps, conversations = extract_all_data(db_pattern)
+def build_full_report(output_path=DEFAULT_OUTPUT_PATH, open_browser=False):
+    print("⏳ Scanning ~/.gemini/antigravity-cli/ SQLite conversation databases...")
+    steps, conversations = extract_all_data()
 
     now = datetime.now()
     today_date = now.date()
     today_start = datetime(now.year, now.month, now.day)
     yesterday_start = today_start - timedelta(days=1)
     
+    # Week start (Monday)
     week_start = today_start - timedelta(days=today_start.weekday())
     last_week_start = week_start - timedelta(days=7)
     last_week_end = week_start
     
+    # Month start
     month_start = today_start.replace(day=1)
     last_month_end = month_start
     if month_start.month == 1:
@@ -242,9 +266,11 @@ def generate_html_report(db_pattern=None, output_path=None):
     else:
         last_month_start = month_start.replace(month=month_start.month - 1, day=1)
 
+    # 7 Days start (today - 6 days)
     seven_days_ago_date = today_date - timedelta(days=6)
     seven_days_ago_start = datetime(seven_days_ago_date.year, seven_days_ago_date.month, seven_days_ago_date.day)
 
+    # ── Time period aggregations ──
     periods = {
         "all":        defaultdict(int),
         "today":      defaultdict(int),
@@ -256,18 +282,33 @@ def generate_html_report(db_pattern=None, output_path=None):
     }
 
     models = defaultdict(lambda: defaultdict(int))
-    hourly_buckets = {}
+    hourly_buckets = {}  # "YYYY-MM-DD HH" -> dict
 
+    # Hourly buckets for Today chart (24 hours)
     chart_today_hours = {h: {"u": 0, "c": 0, "o": 0, "cst": 0.0} for h in range(24)}
+
+    # Daily buckets for This Week (7 days: Mon..Sun)
     chart_week_days = {d: {"u": 0, "c": 0, "o": 0, "cst": 0.0} for d in range(7)}
+
+    # Daily buckets for This Month (days 1..days in month)
     days_in_current_month = (month_start.replace(month=month_start.month % 12 + 1, day=1) - timedelta(days=1)).day if month_start.month < 12 else 31
     chart_month_days = {d: {"u": 0, "c": 0, "o": 0, "cst": 0.0} for d in range(1, days_in_current_month + 1)}
 
+    # Heatmap 7x24 grid: 7 rows (days 0..6) x 24 cols (hours 0..23)
     heatmap_grid = [[{"total": 0, "cost": 0.0, "turns": 0, "uncached": 0, "cached": 0, "output": 0} for _ in range(24)] for _ in range(7)]
+
+    # Cache efficiency trend (by active hour in last 7 days)
     cache_trend_data = {}
 
-    minute_buckets = defaultdict(lambda: {"queries": 0, "total_tokens": 0, "output_tokens": 0, "gen_dur": 0.0})
-    tps_samples = []
+    # ── Fleet & Multi-Agent Throughput Analytics (TPS & QPM) ──
+    minute_buckets = defaultdict(lambda: {
+        "queries": 0,
+        "total_tokens": 0,
+        "output_tokens": 0,
+        "gen_dur": 0.0,
+        "active_convs": set(),
+        "step_tps_list": []
+    })
 
     for s in steps:
         dt = datetime.fromtimestamp(s["ts"]) if s["ts"] > 0 else now
@@ -289,6 +330,7 @@ def generate_html_report(db_pattern=None, output_path=None):
 
         add_p("all")
 
+        # Today vs Yesterday
         if dt >= today_start:
             add_p("today")
             chart_today_hours[dt.hour]["u"] += u
@@ -298,9 +340,10 @@ def generate_html_report(db_pattern=None, output_path=None):
         elif yesterday_start <= dt < today_start:
             add_p("yesterday")
 
+        # This Week vs Last Week
         if dt >= week_start:
             add_p("week")
-            wd = dt.weekday()
+            wd = dt.weekday() # 0 = Mon, 6 = Sun
             chart_week_days[wd]["u"] += u
             chart_week_days[wd]["c"] += c
             chart_week_days[wd]["o"] += o
@@ -308,6 +351,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         elif last_week_start <= dt < last_week_end:
             add_p("last_week")
 
+        # This Month vs Last Month
         if dt >= month_start:
             add_p("month")
             if dt.day in chart_month_days:
@@ -318,6 +362,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         elif last_month_start <= dt < last_month_end:
             add_p("last_month")
 
+        # Heatmap & Hourly aggregation (last 7 days)
         if dt >= seven_days_ago_start:
             day_idx = (dt.date() - seven_days_ago_date).days
             if 0 <= day_idx < 7 and 0 <= dt.hour < 24:
@@ -347,6 +392,7 @@ def generate_html_report(db_pattern=None, output_path=None):
             hb["thinking"] += thk
             hb["response"] += rsp
 
+        # Models
         mname = MODEL_NAMES.get(s["model_id"], f"Model_{s['model_id']}")
         m = models[mname]
         m["turns"] += 1
@@ -359,6 +405,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         m["orig_cost"] += orig_c
         m["savings"] += sav_c
 
+        # Throughput buckets (TPS & QPM with multi-agent concurrency)
         if s["ts"] > 0:
             min_key = dt.strftime("%Y-%m-%d %H:%M")
             mb = minute_buckets[min_key]
@@ -366,28 +413,58 @@ def generate_html_report(db_pattern=None, output_path=None):
             mb["total_tokens"] += (u + c + o)
             mb["output_tokens"] += o
             mb["gen_dur"] += dur
+            mb["active_convs"].add(s["conv_id"])
             if dur > 0.08 and o > 5:
-                tps = o / dur
-                tps_samples.append(tps)
+                step_tps = o / dur
+                mb["step_tps_list"].append(step_tps)
 
     for p in periods.values():
         p["total"] = p["uncached"] + p["cached"] + p["output"]
 
-    qpm_vals = [v["queries"] for v in minute_buckets.values()] if minute_buckets else [0]
-    peak_qpm = max(qpm_vals) if qpm_vals else 0
-    avg_qpm = (sum(qpm_vals) / len(qpm_vals)) if qpm_vals else 0.0
-    peak_tps = max(tps_samples) if tps_samples else 0.0
-    avg_tps = (sum(tps_samples) / len(tps_samples)) if tps_samples else 0.0
+    # ── Compute Fleet & Per-Agent Throughput Metrics ──
+    fleet_qpm_vals = [v["queries"] for v in minute_buckets.values()] if minute_buckets else [0]
+    agent_qpm_vals = [
+        round(v["queries"] / len(v["active_convs"]), 1) if v["active_convs"] else 0
+        for v in minute_buckets.values()
+    ]
+    concurrent_agent_counts = [len(v["active_convs"]) for v in minute_buckets.values()] if minute_buckets else [1]
+    
+    all_step_tps = [t for v in minute_buckets.values() for t in v["step_tps_list"]]
 
+    peak_fleet_qpm = max(fleet_qpm_vals) if fleet_qpm_vals else 0
+    avg_fleet_qpm = (sum(fleet_qpm_vals) / len(fleet_qpm_vals)) if fleet_qpm_vals else 0.0
+    
+    peak_agent_qpm = max(agent_qpm_vals) if agent_qpm_vals else 0.0
+    avg_agent_qpm = (sum(agent_qpm_vals) / len(agent_qpm_vals)) if agent_qpm_vals else 0.0
+
+    peak_concurrent_agents = max(concurrent_agent_counts) if concurrent_agent_counts else 1
+
+    peak_agent_tps = max(all_step_tps) if all_step_tps else 0.0
+    avg_agent_tps = (sum(all_step_tps) / len(all_step_tps)) if all_step_tps else 0.0
+
+    # 60 most recent active minutes timeline
     sorted_min_keys = sorted(minute_buckets.keys())[-60:]
     chart_qpm_labels = [k.split()[1] for k in sorted_min_keys]
-    chart_qpm_vals = [minute_buckets[k]["queries"] for k in sorted_min_keys]
-    chart_tps_vals = [
+    chart_fleet_qpm = [minute_buckets[k]["queries"] for k in sorted_min_keys]
+    chart_agent_qpm = [
+        round(minute_buckets[k]["queries"] / len(minute_buckets[k]["active_convs"]), 1)
+        if minute_buckets[k]["active_convs"] else 0
+        for k in sorted_min_keys
+    ]
+    chart_concurrent_agents = [len(minute_buckets[k]["active_convs"]) for k in sorted_min_keys]
+
+    chart_fleet_tps = [
         round((minute_buckets[k]["output_tokens"] / minute_buckets[k]["gen_dur"]), 1)
         if minute_buckets[k]["gen_dur"] > 0 else 0
         for k in sorted_min_keys
     ]
+    chart_agent_tps = [
+        round((minute_buckets[k]["output_tokens"] / minute_buckets[k]["gen_dur"] / len(minute_buckets[k]["active_convs"])), 1)
+        if minute_buckets[k]["gen_dur"] > 0 and minute_buckets[k]["active_convs"] else 0
+        for k in sorted_min_keys
+    ]
 
+    # ── Role Pivot Data ──
     role_pivot = defaultdict(lambda: defaultdict(int))
     for cv in conversations.values():
         cat = cv["cat"]
@@ -405,6 +482,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         rp["orig_cost"] += orig_c
         rp["savings"] += sav_c
 
+    # ── Prepare Chart.js Payloads ──
     chart_payload = {
         "donut_all": [periods["all"]["uncached"], periods["all"]["cached"], periods["all"]["output"]],
         "donut_out": [periods["all"]["thinking"], periods["all"]["response"]],
@@ -455,11 +533,15 @@ def generate_html_report(db_pattern=None, output_path=None):
         },
         "throughput": {
             "labels": chart_qpm_labels,
-            "qpm": chart_qpm_vals,
-            "tps": chart_tps_vals,
+            "fleet_qpm": chart_fleet_qpm,
+            "agent_qpm": chart_agent_qpm,
+            "concurrent_agents": chart_concurrent_agents,
+            "fleet_tps": chart_fleet_tps,
+            "agent_tps": chart_agent_tps,
         }
     }
 
+    # ── Render HTML Components ──
     grand_all = periods["all"]
     grand_today = periods["today"]
     grand_prompt = grand_all["uncached"] + grand_all["cached"]
@@ -495,6 +577,7 @@ def generate_html_report(db_pattern=None, output_path=None):
     </div>
     """
 
+    # A2: 4 Summary Cards
     def make_summary_card(title_key, default_title, p_key):
         p = periods[p_key]
         p_prompt = p["uncached"] + p["cached"]
@@ -528,6 +611,7 @@ def generate_html_report(db_pattern=None, output_path=None):
     </div>
     """
 
+    # B2: Heatmap Table
     def get_heat_style(val, max_v):
         if val == 0:
             return "background:hsl(220,15%,12%);color:hsl(220,10%,35%);"
@@ -583,6 +667,7 @@ def generate_html_report(db_pattern=None, output_path=None):
 
         hm_body_html += f"<td class='hm-row-tot'>{format_num(row_tot_tok)}</td><td class='hm-row-cst'>${row_tot_cst:.4f}</td></tr>"
 
+    # Bottom Column Totals Row (Showing both Tokens and Cost)
     hm_body_html += "<tr class='hm-col-tot-row'><td class='hm-sticky-left' style='font-weight:700;' data-i18n='hm_col_summary_lbl'>7日时段汇总</td>"
     for h in range(24):
         cst_col_str = f"${col_costs[h]:.2f}" if col_costs[h] > 0 else "—"
@@ -595,6 +680,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         """
     hm_body_html += f"<td class='hm-grand-tot'>{format_num(sum(col_tokens))}</td><td class='hm-grand-cst'>${sum(col_costs):.4f}</td></tr>"
 
+    # C1: Period Comparison Table Rows
     def render_period_row(label_key, default_lbl, curr_key, prev_key):
         curr = periods[curr_key]
         prev = periods[prev_key] if prev_key else None
@@ -635,6 +721,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         render_period_row("p_last_month", "上月", "last_month", None)
     )
 
+    # C2: Model Breakdown Rows
     model_rows_html = ""
     for mname, ms in sorted(models.items(), key=lambda x: (x[1]["uncached"] + x[1]["cached"] + x[1]["output"]), reverse=True):
         mtot = ms["uncached"] + ms["cached"] + ms["output"]
@@ -653,6 +740,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         </tr>
         """
 
+    # C3: Agent Role Pivot Rows
     role_rows_html = ""
     for cat, rp in sorted(role_pivot.items(), key=lambda x: x[1]["total"], reverse=True):
         cost_cell = format_cost_html(rp["actual_cost"], rp["orig_cost"], rp["cached"])
@@ -671,6 +759,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         </tr>
         """
 
+    # C4: Top 20 Conversations Rows
     conv_rows_html = ""
     sorted_convs = sorted(conversations.values(), key=lambda x: x["total"], reverse=True)
     for i, cr in enumerate(sorted_convs[:20], 1):
@@ -691,6 +780,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         </tr>
         """
 
+    # C5: Last 7 Days Hourly Detail Rows
     hourly_detail_html = ""
     for hk in sorted(hourly_buckets.keys(), reverse=True):
         hb = hourly_buckets[hk]
@@ -711,6 +801,7 @@ def generate_html_report(db_pattern=None, output_path=None):
         </tr>
         """
 
+    # ── Assemble Master HTML ──
     generated_at_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
     html_template = f"""<!DOCTYPE html>
@@ -736,6 +827,7 @@ def generate_html_report(db_pattern=None, output_path=None):
     --teal: hsl(160,70%,50%);
     --orange: hsl(32,95%,60%);
     --purple: hsl(270,75%,68%);
+    --pink: hsl(330,80%,65%);
     --red: hsl(0,75%,62%);
     --radius-lg: 12px;
     --radius-md: 8px;
@@ -796,6 +888,7 @@ code {{ font-family: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, 
 .text-teal {{ color: var(--teal) !important; }}
 .text-orange {{ color: var(--orange) !important; }}
 .text-purple {{ color: var(--purple) !important; }}
+.text-pink {{ color: var(--pink) !important; }}
 .text-green {{ color: hsl(160,70%,50%) !important; }}
 
 .cost-orig {{ text-decoration: line-through; color: var(--text-2); font-size: 0.85em; margin-right: 4px; }}
@@ -803,7 +896,7 @@ code {{ font-family: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, 
 .cost-save {{ color: hsl(160,70%,50%); font-size: 0.78em; margin-left: 4px; }}
 
 .kpi-strip {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;
     margin-bottom: 20px;
 }}
 .kpi-card {{
@@ -1015,39 +1108,45 @@ details > summary:hover {{ color: var(--accent); }}
     </table>
 </div>
 
-<!-- ── TPS & QPM Throughput Analytics Section ── -->
-<div class="section-title"><span class="sec-tag">THROUGHPUT</span> <span data-i18n="tps_qpm_title">⚡ 速率与并发吞吐分析 Throughput &amp; Concurrency (TPS / QPM)</span></div>
+<!-- ── TPS & QPM Throughput Analytics Section (Fleet vs Agent) ── -->
+<div class="section-title"><span class="sec-tag">THROUGHPUT</span> <span data-i18n="tps_qpm_title">⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput &amp; Concurrency</span></div>
 
 <div class="kpi-strip" style="margin-bottom:20px;">
     <div class="kpi-card">
-        <div class="kpi-label" data-i18n="tps_avg_lbl">平均生成速率 (Avg Output TPS)</div>
-        <div class="kpi-value text-accent">{avg_tps:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
-        <div class="kpi-sub" data-i18n="tps_avg_sub">模型活跃生成阶段平均输出速度</div>
+        <div class="kpi-label" data-i18n="tps_avg_lbl">单Agent平均生成速度 (Avg Agent TPS)</div>
+        <div class="kpi-value text-accent">{avg_agent_tps:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
+        <div class="kpi-sub" data-i18n="tps_avg_sub">活跃生成期间单Agent平均推理速度</div>
     </div>
     <div class="kpi-card">
-        <div class="kpi-label" data-i18n="tps_peak_lbl">峰值生成速率 (Peak Output TPS)</div>
-        <div class="kpi-value text-orange">{peak_tps:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
+        <div class="kpi-label" data-i18n="tps_peak_lbl">单Agent峰值爆发速率 (Peak Agent TPS)</div>
+        <div class="kpi-value text-orange">{peak_agent_tps:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
         <div class="kpi-sub" data-i18n="tps_peak_sub">单次调用最快 Token 爆发速率</div>
     </div>
     <div class="kpi-card">
-        <div class="kpi-label" data-i18n="qpm_avg_lbl">活跃期平均请求频次 (Avg QPM)</div>
-        <div class="kpi-value text-blue">{avg_qpm:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">req/min</span></div>
-        <div class="kpi-sub" data-i18n="qpm_avg_sub">活跃时间窗口内平均每分钟请求数</div>
+        <div class="kpi-label" data-i18n="qpm_fleet_peak_lbl">集群最高并发请求 (Peak Fleet QPM)</div>
+        <div class="kpi-value text-purple">{peak_fleet_qpm} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">req/min</span></div>
+        <div class="kpi-sub"><span data-i18n="qpm_agent_peak_lbl">单Agent最高</span> {peak_agent_qpm:.0f} req/m · <span data-i18n="qpm_fleet_avg_lbl">均值</span> {avg_fleet_qpm:.1f} req/m</div>
     </div>
     <div class="kpi-card">
-        <div class="kpi-label" data-i18n="qpm_peak_lbl">峰值并发请求频次 (Peak QPM)</div>
-        <div class="kpi-value text-purple">{peak_qpm} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">req/min</span></div>
-        <div class="kpi-sub" data-i18n="qpm_peak_sub">单分钟最高并发 Agent 调度频次</div>
+        <div class="kpi-label" data-i18n="concurrent_agents_lbl">最高并发子代理数 (Peak Concurrent Agents)</div>
+        <div class="kpi-value text-teal">{peak_concurrent_agents} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">Agents</span></div>
+        <div class="kpi-sub" data-i18n="concurrent_agents_sub">多代理小队 (Dev/QA/PM) 同步并发执行峰值</div>
     </div>
 </div>
 
 <div class="barchart-grid">
     <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_qpm_title">⏱️ 请求频次并发走势 (QPM Timeline)</span><span class="card-tag">req / min</span></div>
+        <div class="chart-box-hdr">
+            <span class="chart-box-title" data-i18n="chart_qpm_title">⏱️ 请求频次并发走势 (集群总 QPM vs 单Agent平均)</span>
+            <span class="card-tag">Dual-Line QPM</span>
+        </div>
         <div class="chart-container-bar"><canvas id="chart_qpm"></canvas></div>
     </div>
     <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_tps_title">⚡ Token 生成吞吐速率 (TPS Timeline)</span><span class="card-tag">tokens / sec</span></div>
+        <div class="chart-box-hdr">
+            <span class="chart-box-title" data-i18n="chart_tps_title">⚡ Token 生成吞吐速率 (集群总吞吐 vs 单Agent平均)</span>
+            <span class="card-tag">Dual-Line TPS</span>
+        </div>
         <div class="chart-container-bar"><canvas id="chart_tps"></canvas></div>
     </div>
 </div>
@@ -1207,7 +1306,7 @@ details > summary:hover {{ color: var(--accent); }}
             <ul>
                 <li><strong>Gemini 3.7 Flash 定价</strong>: Uncached <code>$0.075/1M</code>, Cached <code>$0.01875/1M</code> (75% Off), Output <code>$0.30/1M</code>。</li>
                 <li><strong>TPS (Tokens/Sec)</strong>: 单轮调用输出 Token / 真实耗时 <code>OutputTokens / Duration</code>。</li>
-                <li><strong>QPM (Queries/Min)</strong>: 每分钟内并发发起的 LLM 交互请求总数。</li>
+                <li><strong>QPM (Queries/Min)</strong>: 每分钟内并发发起的 LLM 交互请求总数（支持集群总计与单 Agent 平均）。</li>
                 <li><strong>当前认证模式</strong>: <code>~/.gemini/settings.json</code> 为 <code>oauth-personal</code>，运行在个人 Google 账户配额下。</li>
             </ul>
         </div>
@@ -1215,7 +1314,7 @@ details > summary:hover {{ color: var(--accent); }}
 </div>
 
 <div class="footer">
-    Antigravity CLI Batch Runner Telemetry &nbsp;·&nbsp; Data Source: <code>~/.gemini/antigravity-cli/conversations/*.db</code> &nbsp;·&nbsp; Exported to <code id="footer_export_path">{output_path or "default"}</code>
+    Antigravity CLI Batch Runner Telemetry &nbsp;·&nbsp; Data Source: <code>~/.gemini/antigravity-cli/conversations/*.db</code> &nbsp;·&nbsp; Exported to <code id="footer_export_path">{output_path}</code>
 </div>
 
 <!-- ════════════════════════ Chart.js & i18n Logic ════════════════════════ -->
@@ -1229,7 +1328,7 @@ const I18N_DICT = {{
         zone_a_title: "🚀 核心驾驶舱 Executive Cockpit",
         zone_b_title: "📊 多视角趋势与分布分析 Multi-Perspective Analytics",
         zone_c_title: "📋 多维透视、对比与明细 Pivot Tables & Comparisons",
-        tps_qpm_title: "⚡ 速率与并发吞吐分析 Throughput & Concurrency (TPS / QPM)",
+        tps_qpm_title: "⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput & Concurrency",
         kpi_tot_tok: "全局总消耗",
         kpi_tot_cst: "等效商业成本",
         kpi_today_tok: "今日消耗",
@@ -1260,8 +1359,8 @@ const I18N_DICT = {{
         chart_week_cst: "📆 本周 成本支出趋势",
         chart_today_tok: "🕐 今日 每小时 Token 消耗",
         chart_today_cst: "🕐 今日 每小时 成本支出",
-        chart_qpm_title: "⏱️ 请求频次并发走势 (QPM Timeline)",
-        chart_tps_title: "⚡ Token 生成吞吐速率 (TPS Timeline)",
+        chart_qpm_title: "⏱️ 请求频次并发走势 (集群总 QPM vs 单Agent平均)",
+        chart_tps_title: "⚡ Token 生成吞吐速率 (集群总吞吐 vs 单Agent平均)",
         chart_roles_title: "👥 Agent 角色分类消耗对比",
         chart_trend_title: "📈 缓存效率与时段吞吐走势",
         heatmap_title: "🗓️ 7天 × 24小时 方格热力图",
@@ -1270,14 +1369,15 @@ const I18N_DICT = {{
         hm_day_tok: "日总 Token",
         hm_day_cst: "日总成本",
         hm_col_summary_lbl: "7日时段汇总",
-        tps_avg_lbl: "平均生成速率 (Avg Output TPS)",
-        tps_avg_sub: "模型活跃生成阶段平均输出速度",
-        tps_peak_lbl: "峰值生成速率 (Peak Output TPS)",
+        tps_avg_lbl: "单Agent平均生成速度 (Avg Agent TPS)",
+        tps_avg_sub: "活跃生成期间单Agent平均推理速度",
+        tps_peak_lbl: "单Agent峰值爆发速率 (Peak Agent TPS)",
         tps_peak_sub: "单次调用最快 Token 爆发速率",
-        qpm_avg_lbl: "活跃期平均请求频次 (Avg QPM)",
-        qpm_avg_sub: "活跃时间窗口内平均每分钟请求数",
-        qpm_peak_lbl: "峰值并发请求频次 (Peak QPM)",
-        qpm_peak_sub: "单分钟最高并发 Agent 调度频次",
+        qpm_fleet_peak_lbl: "集群最高并发请求 (Peak Fleet QPM)",
+        qpm_agent_peak_lbl: "单Agent最高",
+        qpm_fleet_avg_lbl: "均值",
+        concurrent_agents_lbl: "最高并发子代理数 (Peak Concurrent Agents)",
+        concurrent_agents_sub: "多代理小队 (Dev/QA/PM) 同步并发执行峰值",
         tbl_period_title: "🔄 时段环比对比表 (Period Comparison)",
         tbl_model_title: "🤖 按模型细分统计 (Model Breakdown)",
         tbl_roles_title: "🎭 Agent 角色透视表 (Agent Role Pivot)",
@@ -1322,7 +1422,7 @@ const I18N_DICT = {{
         zone_a_title: "🚀 Executive Cockpit",
         zone_b_title: "📊 Multi-Perspective Analytics",
         zone_c_title: "📋 Pivot Tables & Comparisons",
-        tps_qpm_title: "⚡ Throughput & Concurrency (TPS / QPM)",
+        tps_qpm_title: "⚡ Throughput & Concurrency (Fleet Total vs Per-Agent Avg)",
         kpi_tot_tok: "Total Tokens",
         kpi_tot_cst: "Total Estimated Cost",
         kpi_today_tok: "Today Tokens",
@@ -1353,8 +1453,8 @@ const I18N_DICT = {{
         chart_week_cst: "📆 This Week Cost Trend",
         chart_today_tok: "🕐 Today Hourly Token Usage",
         chart_today_cst: "🕐 Today Hourly Cost Trend",
-        chart_qpm_title: "⏱️ Request Concurrency (QPM Timeline)",
-        chart_tps_title: "⚡ Token Generation Speed (TPS Timeline)",
+        chart_qpm_title: "⏱️ Request Concurrency (Fleet Total vs Per-Agent Avg)",
+        chart_tps_title: "⚡ Token Generation Speed (Fleet Total vs Per-Agent Avg)",
         chart_roles_title: "👥 Agent Role Breakdown",
         chart_trend_title: "📈 Cache Efficiency & Throughput Trend",
         heatmap_title: "🗓️ 7-Day × 24-Hour Grid Heatmap",
@@ -1363,14 +1463,15 @@ const I18N_DICT = {{
         hm_day_tok: "Daily Tokens",
         hm_day_cst: "Daily Cost",
         hm_col_summary_lbl: "7-Day Column Totals",
-        tps_avg_lbl: "Avg Generation Speed (Avg Output TPS)",
-        tps_avg_sub: "Mean generation rate during active inference",
-        tps_peak_lbl: "Peak Generation Speed (Peak Output TPS)",
-        tps_peak_sub: "Maximum burst generation speed observed",
-        qpm_avg_lbl: "Avg Request Frequency (Avg QPM)",
-        qpm_avg_sub: "Mean queries per minute across active windows",
-        qpm_peak_lbl: "Peak Concurrency (Peak QPM)",
-        qpm_peak_sub: "Maximum concurrent agent queries in a single minute",
+        tps_avg_lbl: "Avg Agent Speed (Avg Agent TPS)",
+        tps_avg_sub: "Mean generation rate per active agent during inference",
+        tps_peak_lbl: "Peak Agent Speed (Peak Agent TPS)",
+        tps_peak_sub: "Maximum burst generation speed observed per agent",
+        qpm_fleet_peak_lbl: "Peak Fleet Requests (Peak Fleet QPM)",
+        qpm_agent_peak_lbl: "Peak Agent",
+        qpm_fleet_avg_lbl: "Mean",
+        concurrent_agents_lbl: "Peak Concurrent Subagents",
+        concurrent_agents_sub: "Maximum simultaneous agent squad members running",
         tbl_period_title: "🔄 Period Comparison Matrix",
         tbl_model_title: "🤖 Model Breakdown Matrix",
         tbl_roles_title: "🎭 Agent Role Pivot Matrix",
@@ -1446,6 +1547,7 @@ Chart.defaults.borderColor = 'hsl(220,12%,18%)';
 Chart.defaults.font.family = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
 Chart.defaults.font.size = 11;
 
+// Donut 1: All Tokens
 new Chart(document.getElementById('donut_all'), {{
     type: 'doughnut',
     data: {{
@@ -1468,6 +1570,7 @@ new Chart(document.getElementById('donut_all'), {{
     }}
 }});
 
+// Donut 2: Output Breakdown
 new Chart(document.getElementById('donut_out'), {{
     type: 'doughnut',
     data: {{
@@ -1490,6 +1593,7 @@ new Chart(document.getElementById('donut_out'), {{
     }}
 }});
 
+// Stacked Bar Helper
 const makeBarOpts = (isUsd) => ({{
     responsive: true,
     maintainAspectRatio: false,
@@ -1530,67 +1634,127 @@ function createStackedBar(canvasId, labels, uData, cData, oData, isUsd) {{
     }});
 }}
 
+// Month Charts
 createStackedBar('bar_month_tok', DATA.month.labels, DATA.month.u, DATA.month.c, DATA.month.o, false);
 createStackedBar('bar_month_cst', DATA.month.labels, DATA.month.cst_u, DATA.month.cst_c, DATA.month.cst_o, true);
+
+// Week Charts
 createStackedBar('bar_week_tok', DATA.week.labels, DATA.week.u, DATA.week.c, DATA.week.o, false);
 createStackedBar('bar_week_cst', DATA.week.labels, DATA.week.cst_u, DATA.week.cst_c, DATA.week.cst_o, true);
+
+// Today Charts
 createStackedBar('bar_today_tok', DATA.today.labels, DATA.today.u, DATA.today.c, DATA.today.o, false);
 createStackedBar('bar_today_cst', DATA.today.labels, DATA.today.cst_u, DATA.today.cst_c, DATA.today.cst_o, true);
 
+// QPM Concurrency Chart (Dual-Series: Fleet Total vs Avg Per Agent + Agent count)
 new Chart(document.getElementById('chart_qpm'), {{
     type: 'bar',
     data: {{
         labels: DATA.throughput.labels,
-        datasets: [{{
-            label: 'Queries / Min (QPM)',
-            data: DATA.throughput.qpm,
-            backgroundColor: 'hsl(270,75%,68%)',
-            borderRadius: 3
-        }}]
+        datasets: [
+            {{
+                type: 'bar',
+                label: '集群总请求 (Fleet Total QPM)',
+                data: DATA.throughput.fleet_qpm,
+                backgroundColor: 'hsla(270,75%,68%,0.75)',
+                borderRadius: 3,
+                yAxisID: 'y_qpm',
+                order: 2
+            }},
+            {{
+                type: 'line',
+                label: '单Agent平均 (Avg QPM/Agent)',
+                data: DATA.throughput.agent_qpm,
+                borderColor: 'hsl(330,80%,65%)',
+                backgroundColor: 'transparent',
+                borderWidth: 2,
+                pointRadius: 2,
+                yAxisID: 'y_qpm',
+                order: 1
+            }},
+            {{
+                type: 'line',
+                label: '并发 Agent 数 (Active Agents)',
+                data: DATA.throughput.concurrent_agents,
+                borderColor: 'hsl(160,70%,50%)',
+                borderDash: [3, 3],
+                backgroundColor: 'transparent',
+                borderWidth: 1.5,
+                pointRadius: 0,
+                yAxisID: 'y_agents',
+                order: 0
+            }}
+        ]
     }},
     options: {{
         responsive: true,
         maintainAspectRatio: false,
         plugins: {{
             legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{ callbacks: {{ label: ctx => ` 并发请求数: ${{ctx.parsed.y}} req/min` }} }}
+            tooltip: {{
+                callbacks: {{
+                    label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.y}}`
+                }}
+            }}
         }},
         scales: {{
             x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
-            y: {{ grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ precision: 0 }} }}
+            y_qpm: {{
+                type: 'linear', position: 'left',
+                grid: {{ color: 'hsl(220,12%,16%)' }},
+                ticks: {{ precision: 0 }}
+            }},
+            y_agents: {{
+                type: 'linear', position: 'right', min: 0, max: 6,
+                grid: {{ display: false }},
+                ticks: {{ stepSize: 1, callback: v => v + ' 🤖' }}
+            }}
         }}
     }}
 }});
 
+// TPS Speed Chart (Dual-Series: Fleet Total Output TPS vs Avg Per Agent TPS)
 new Chart(document.getElementById('chart_tps'), {{
     type: 'line',
     data: {{
         labels: DATA.throughput.labels,
-        datasets: [{{
-            label: 'Output TPS (tokens/s)',
-            data: DATA.throughput.tps,
-            borderColor: 'hsl(32,95%,60%)',
-            backgroundColor: 'hsla(32,95%,60%,0.15)',
-            borderWidth: 2,
-            pointRadius: 2,
-            tension: 0.2,
-            fill: true
-        }}]
+        datasets: [
+            {{
+                label: '集群总生成吞吐 (Fleet Total TPS)',
+                data: DATA.throughput.fleet_tps,
+                borderColor: 'hsl(32,95%,60%)',
+                backgroundColor: 'hsla(32,95%,60%,0.12)',
+                borderWidth: 2,
+                pointRadius: 2,
+                tension: 0.2,
+                fill: true
+            }},
+            {{
+                label: '单Agent平均速度 (Avg Agent TPS)',
+                data: DATA.throughput.agent_tps,
+                borderColor: 'hsl(160,70%,50%)',
+                backgroundColor: 'transparent',
+                borderWidth: 1.8,
+                pointRadius: 2,
+                tension: 0.2
+            }}
+        ]
     }},
     options: {{
         responsive: true,
         maintainAspectRatio: false,
         plugins: {{
             legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{ callbacks: {{ label: ctx => ` 输出速率: ${{ctx.parsed.y}} tok/s` }} }}
+            tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.y}} tok/s` }} }}
         }},
         scales: {{
             x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
-            y: {{ grid: {{ color: 'hsl(220,12%,16%)' }} }}
+            y: {{ grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => v + ' t/s' }} }}
         }}
     }}
 }});
 
+// Roles Horizontal Stacked Bar
 new Chart(document.getElementById('bar_roles'), {{
     type: 'bar',
     data: {{
@@ -1616,6 +1780,7 @@ new Chart(document.getElementById('bar_roles'), {{
     }}
 }});
 
+// Dual-Axis Cache Trend
 new Chart(document.getElementById('line_trend'), {{
     type: 'line',
     data: {{
@@ -1676,22 +1841,38 @@ new Chart(document.getElementById('line_trend'), {{
 </html>
 """
 
-    if output_path:
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(html_template)
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
+        f.write(html_template)
 
-    return {
-        "html": html_template,
-        "conversations": len(conversations),
-        "turns": grand_all['turns'],
-        "total_tokens": grand_all['total'],
-        "actual_cost": grand_all['actual_cost'],
-        "orig_cost": grand_all['orig_cost'],
-        "savings": grand_all['savings'],
-        "avg_tps": avg_tps,
-        "peak_tps": peak_tps,
-        "avg_qpm": avg_qpm,
-        "peak_qpm": peak_qpm,
-        "output_path": output_path
-    }
+    print("=================================================================")
+    print(f"✅ HTML Report successfully generated at: {output_path}")
+    print(f"   Total Conversations: {len(conversations)}")
+    print(f"   Total LLM Turns:     {grand_all['turns']:,}")
+    print(f"   Total Tokens:        {grand_all['total']:,}")
+    print(f"   Actual Cost (Flash): ${grand_all['actual_cost']:.4f} USD")
+    print(f"   Saved via Caching:   ${grand_all['savings']:.4f} USD (Original: ${grand_all['orig_cost']:.4f})")
+    print(f"   Throughput (Fleet):  Peak QPM={peak_fleet_qpm} req/m, Avg QPM={avg_fleet_qpm:.1f} req/m, Peak Concurrent Agents={peak_concurrent_agents}")
+    print(f"   Throughput (Agent):  Avg TPS={avg_agent_tps:.1f} tok/s (Peak={peak_agent_tps:.1f}), Peak Agent QPM={peak_agent_qpm:.1f} req/m")
+    print("=================================================================")
+    print(f"👉 To view the report, run: open {output_path}")
+
+    if open_browser:
+        try:
+            subprocess.run(["open", output_path], check=False)
+        except Exception:
+            pass
+
+# ─────────────────────────── CLI Entrypoint ───────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Antigravity CLI Token & Cost Audit Report Generator")
+    parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT_PATH, help=f"Output HTML report path (default: {DEFAULT_OUTPUT_PATH})")
+    parser.add_argument("--open", action="store_true", default=True, help="Automatically open generated HTML report in browser (default: True)")
+    parser.add_argument("--no-open", action="store_false", dest="open", help="Do not open browser automatically")
+    args = parser.parse_args()
+
+    build_full_report(output_path=args.output, open_browser=args.open)
+
+if __name__ == "__main__":
+    main()

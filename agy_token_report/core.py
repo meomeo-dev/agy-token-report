@@ -137,8 +137,9 @@ def get_role_category(role_name):
 
 # ─────────────────────────── Data Extraction & Parsing ───────────────────────────
 
-def extract_all_data():
-    db_paths = glob.glob(DB_PATTERN)
+def extract_all_data(db_pattern=None):
+    pattern = db_pattern or DB_PATTERN
+    db_paths = glob.glob(pattern)
     steps = []
     conversations = {}
 
@@ -242,11 +243,8 @@ def extract_all_data():
 
     return steps, conversations
 
-# ─────────────────────────── Aggregation & Report Generation ───────────────────────────
-
-def build_full_report(output_path=DEFAULT_OUTPUT_PATH, open_browser=False):
-    print("⏳ Scanning ~/.gemini/antigravity-cli/ SQLite conversation databases...")
-    steps, conversations = extract_all_data()
+def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_browser=False):
+    steps, conversations = extract_all_data(db_pattern=db_pattern)
 
     now = datetime.now()
     today_date = now.date()
@@ -1713,7 +1711,7 @@ new Chart(document.getElementById('chart_qpm'), {{
     }}
 }});
 
-// TPS Speed Chart (Dual-Series: Fleet Total Output TPS vs Avg Per Agent TPS)
+// TPS Speed Chart (Dual-Axis: Fleet Total Output TPS vs Avg Per Agent TPS)
 new Chart(document.getElementById('chart_tps'), {{
     type: 'line',
     data: {{
@@ -1723,20 +1721,22 @@ new Chart(document.getElementById('chart_tps'), {{
                 label: '集群总生成吞吐 (Fleet Total TPS)',
                 data: DATA.throughput.fleet_tps,
                 borderColor: 'hsl(32,95%,60%)',
-                backgroundColor: 'hsla(32,95%,60%,0.12)',
+                backgroundColor: 'hsla(32,95%,60%,0.15)',
                 borderWidth: 2,
                 pointRadius: 2,
                 tension: 0.2,
-                fill: true
+                fill: true,
+                yAxisID: 'y_fleet'
             }},
             {{
                 label: '单Agent平均速度 (Avg Agent TPS)',
                 data: DATA.throughput.agent_tps,
                 borderColor: 'hsl(160,70%,50%)',
                 backgroundColor: 'transparent',
-                borderWidth: 1.8,
+                borderWidth: 2,
                 pointRadius: 2,
-                tension: 0.2
+                tension: 0.2,
+                yAxisID: 'y_agent'
             }}
         ]
     }},
@@ -1749,7 +1749,16 @@ new Chart(document.getElementById('chart_tps'), {{
         }},
         scales: {{
             x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
-            y: {{ grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => v + ' t/s' }} }}
+            y_fleet: {{
+                type: 'linear', position: 'left',
+                grid: {{ color: 'hsl(220,12%,16%)' }},
+                ticks: {{ callback: v => v + ' t/s (Fleet)' }}
+            }},
+            y_agent: {{
+                type: 'linear', position: 'right',
+                grid: {{ display: false }},
+                ticks: {{ callback: v => v + ' t/s (Agent)' }}
+            }}
         }}
     }}
 }});
@@ -1863,6 +1872,24 @@ new Chart(document.getElementById('line_trend'), {{
         except Exception:
             pass
 
+    return {
+        "output_path": output_path,
+        "conversations": len(conversations),
+        "turns": grand_all["turns"],
+        "total_tokens": grand_all["total"],
+        "actual_cost": grand_all["actual_cost"],
+        "orig_cost": grand_all["orig_cost"],
+        "savings": grand_all["savings"],
+        "avg_tps": avg_agent_tps,
+        "peak_tps": peak_agent_tps,
+        "avg_qpm": avg_fleet_qpm,
+        "peak_qpm": peak_fleet_qpm,
+        "peak_concurrent_agents": peak_concurrent_agents,
+    }
+
+# Alias for backwards compatibility
+build_full_report = generate_html_report
+
 # ─────────────────────────── CLI Entrypoint ───────────────────────────
 
 def main():
@@ -1872,7 +1899,7 @@ def main():
     parser.add_argument("--no-open", action="store_false", dest="open", help="Do not open browser automatically")
     args = parser.parse_args()
 
-    build_full_report(output_path=args.output, open_browser=args.open)
+    generate_html_report(output_path=args.output, open_browser=args.open)
 
 if __name__ == "__main__":
     main()

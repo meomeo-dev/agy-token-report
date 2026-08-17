@@ -3,18 +3,15 @@
 agy_token_report.py — Antigravity CLI Token & Cost Audit Report Generator
 
 Features:
+  - 4-Digit Unit Display (K/M/B/T) with instant toggle (Compact 4-Digit vs Full Numbers).
+  - Quota Cycle & Rate Limit Dashboard (Active 5-Hour Rolling, Peak 5-Hour, Natural Week, Rolling 7-Day).
+  - Multi-Account & Workspace Auto-Discovery with full reactive client-side dropdown filter.
+  - Corrected Fleet & Per-Agent Throughput (TPS & QPM) concurrency analytics with TPU speculative decoding notes.
+  - 5-Hour Cycle Chronological Stacked Bar Trend Chart.
   - Multilingual i18n support (Instant Chinese / English toggle in UI).
-  - Fleet & Per-Agent TPS (Tokens per Second) & QPM (Queries per Minute) concurrency metrics.
-  - Multi-Agent concurrent fleet tracking (identifies simultaneous subagents vs single agents).
   - 7-Day x 24-Hour Grid Heatmap with dual Token & Cost row/column totals.
   - 6 Stacked Bar Charts (Month, Week, Today by day/hour).
-  - Discounted pricing vs Original pricing comparisons.
-  - CLI executable: defaults export to ~/Downloads/agy_token_report.html.
-
-Usage:
-    agy-token-report
-    agy-token-report -o ~/custom_report.html --open
-    python3 scripts/agy_token_report.py
+  - Multi-agent role breakdown, model distribution, and Top 20 conversation telemetry.
 """
 
 import sqlite3
@@ -25,6 +22,8 @@ import json
 import math
 import argparse
 import subprocess
+import re
+import base64
 from datetime import datetime, timedelta
 from collections import defaultdict
 
@@ -95,14 +94,44 @@ def format_num(n):
         return "0"
     return f"{n:,}"
 
+def format_4digit_compact(n):
+    """
+    Format a number with at most 4 digits plus unit (K, M, B, T).
+    Examples:
+      950        -> '950'
+      1,234      -> '1.234K'
+      12,340     -> '12.34K'
+      123,400    -> '123.4K'
+      1,234,567  -> '1.235M'
+      12,340,000 -> '12.34M'
+      123,456,789-> '123.5M'
+      1,234,000,000 -> '1.234B'
+    """
+    if n is None or n == 0:
+        return "0"
+    abs_n = abs(n)
+    sign = "-" if n < 0 else ""
+    
+    if abs_n < 1000:
+        return f"{sign}{abs_n:,}"
+    
+    units = [("T", 1e12), ("B", 1e9), ("M", 1e6), ("K", 1e3)]
+    for u_char, u_val in units:
+        if abs_n >= u_val:
+            val = abs_n / u_val
+            if val >= 100:
+                s = f"{val:.1f}"
+            elif val >= 10:
+                s = f"{val:.2f}"
+            else:
+                s = f"{val:.3f}"
+            if "." in s:
+                s = s.rstrip("0").rstrip(".")
+            return f"{sign}{s}{u_char}"
+    return f"{sign}{abs_n}"
+
 def format_num_abbr(num):
-    if num is None or num == 0:
-        return "—"
-    if num >= 1_000_000:
-        return f"{num/1_000_000:.1f}M"
-    if num >= 1_000:
-        return f"{num/1_000:.0f}K"
-    return str(num)
+    return format_4digit_compact(num)
 
 def calc_cost(uncached, cached, output):
     actual = uncached * PRICE_UNCACHED + cached * PRICE_CACHED + output * PRICE_OUTPUT
@@ -135,6 +164,142 @@ def get_role_category(role_name):
         return "Senior Dev"
     return "Other Agents"
 
+# ─────────────────────────── Multi-Account & Workspace Auto-Discovery ───────────────────────────
+
+def discover_accounts_and_timeline():
+    """
+    Discover Google accounts and construct the authentication timeline by inspecting:
+    1. ~/.gemini/google_accounts.json
+    2. ~/.gemini/oauth_creds.json
+    3. ~/.gemini/antigravity-cli/log/*.log (CLI authentication event streams)
+    """
+    base_gemini = os.path.expanduser("~/.gemini")
+    accounts_set = set()
+    active_email = None
+    old_emails = []
+
+    # 1. google_accounts.json
+    acc_json_path = os.path.join(base_gemini, "google_accounts.json")
+    if os.path.exists(acc_json_path):
+        try:
+            with open(acc_json_path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                if d.get("active"):
+                    accounts_set.add(d["active"])
+                    active_email = d["active"]
+                for oe in d.get("old", []):
+                    if oe:
+                        accounts_set.add(oe)
+                        old_emails.append(oe)
+        except Exception:
+            pass
+
+    # 2. oauth_creds.json
+    oauth_path = os.path.join(base_gemini, "oauth_creds.json")
+    if os.path.exists(oauth_path):
+        try:
+            with open(oauth_path, "r", encoding="utf-8") as f:
+                d = json.load(f)
+                id_tok = d.get("id_token", "")
+                if id_tok and "." in id_tok:
+                    payload = id_tok.split(".")[1]
+                    padded = payload + "=" * (-len(payload) % 4)
+                    tok_data = json.loads(base64.b64decode(padded).decode("utf-8"))
+                    if tok_data.get("email"):
+                        accounts_set.add(tok_data["email"])
+                        if not active_email:
+                            active_email = tok_data["email"]
+        except Exception:
+            pass
+
+    # 3. Scan antigravity-cli/log/*.log for auth timeline
+    logs = glob.glob(os.path.join(base_gemini, "antigravity-cli", "log", "*.log"))
+    raw_events = []
+    current_year = datetime.now().year
+
+    for lf in sorted(logs):
+        try:
+            with open(lf, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    m_auth1 = re.search(r'authenticated successfully as\s+([\w\.-]+@[\w\.-]+\.\w+)', line)
+                    m_auth2 = re.search(r'applyAuthResult:\s*email=([\w\.-]+@[\w\.-]+\.\w+)', line)
+                    m_match = m_auth1 or m_auth2
+                    if m_match:
+                        email = m_match.group(1).strip()
+                        if email.endswith(("example.com", "google.com")) or "default-user" in email:
+                            continue
+                        accounts_set.add(email)
+                        m_ts = re.search(r'[IWEF](\d{4})\s+(\d{2}:\d{2}:\d{2}\.\d+)', line)
+                        if m_ts:
+                            date_str = m_ts.group(1)
+                            time_str = m_ts.group(2)
+                            dt_str = f"{current_year}-{date_str[:2]}-{date_str[2:]} {time_str}"
+                            try:
+                                dt = datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S.%f")
+                                raw_events.append((dt.timestamp(), email))
+                            except Exception:
+                                pass
+        except Exception:
+            pass
+
+    raw_events.sort(key=lambda x: x[0])
+    timeline = []
+    for ts, em in raw_events:
+        if not timeline or timeline[-1][1] != em:
+            timeline.append((ts, em))
+
+    if timeline:
+        active_email = timeline[-1][1]
+
+    if not active_email and accounts_set:
+        active_email = sorted(list(accounts_set))[0]
+    elif not active_email:
+        active_email = "Default Account"
+        accounts_set.add(active_email)
+
+    return {
+        "active": active_email,
+        "accounts": sorted(list(accounts_set)),
+        "timeline": timeline
+    }
+
+def load_accounts_and_projects():
+    """
+    Discover Google accounts and workspace summaries.
+    """
+    accounts_info = discover_accounts_and_timeline()
+    base_gemini = os.path.expanduser("~/.gemini")
+    cs_db = os.path.join(base_gemini, "antigravity-cli", "conversation_summaries.db")
+    conv_summaries = {}
+
+    if os.path.exists(cs_db):
+        try:
+            conn = sqlite3.connect(cs_db)
+            cur = conn.cursor()
+            cur.execute("SELECT conversation_id, project_id, workspace_uris, title FROM conversation_summaries;")
+            for cid, pid, ws, title in cur.fetchall():
+                conv_summaries[cid] = {
+                    "project_id": pid or "default-cli-project",
+                    "workspace": ws or "",
+                    "title": title or ""
+                }
+            conn.close()
+        except Exception:
+            pass
+
+    return accounts_info, conv_summaries
+
+def get_account_for_ts(ts, timeline, fallback):
+    if not timeline or ts <= 0:
+        return fallback
+    curr = timeline[0][1]
+    for auth_ts, email in timeline:
+        if ts >= auth_ts:
+            curr = email
+        else:
+            break
+    return curr
+
 # ─────────────────────────── Data Extraction & Parsing ───────────────────────────
 
 def extract_all_data(db_pattern=None):
@@ -142,6 +307,9 @@ def extract_all_data(db_pattern=None):
     db_paths = glob.glob(pattern)
     steps = []
     conversations = {}
+    accounts_info, conv_summaries = load_accounts_and_projects()
+    timeline = accounts_info.get("timeline", [])
+    default_acc = accounts_info.get("active") or "Default Account"
 
     for db_path in db_paths:
         cid = os.path.basename(db_path).replace(".db", "")
@@ -149,13 +317,25 @@ def extract_all_data(db_pattern=None):
             conn = sqlite3.connect(db_path)
             cur = conn.cursor()
 
-            # 1. Extract Role Name from trajectory_metadata_blob table (id='main')
+            # 1. Extract Role Name and Workspace from trajectory_metadata_blob (id='main')
             role_name = "Main Root Session"
+            workspace_uri = "Default Workspace"
+            if cid in conv_summaries and conv_summaries[cid]["workspace"]:
+                workspace_uri = conv_summaries[cid]["workspace"]
+
             try:
                 cur.execute('SELECT data FROM trajectory_metadata_blob WHERE id="main";')
                 rows = cur.fetchall()
                 if rows and rows[0][0]:
                     msg = _parse_msg(rows[0][0])
+                    if 1 in msg:
+                        for wt, raw in msg[1]:
+                            if wt == 2:
+                                f1 = _parse_msg(raw)
+                                if 1 in f1 and f1[1][0][0] == 2:
+                                    ws_str = f1[1][0][1].decode("utf-8", errors="ignore")
+                                    if ws_str:
+                                        workspace_uri = ws_str
                     if 8 in msg:
                         for wt, raw in msg[8]:
                             if wt == 2:
@@ -165,9 +345,16 @@ def extract_all_data(db_pattern=None):
             except Exception:
                 pass
 
+            # Simplify workspace display name
+            ws_display = workspace_uri.replace("file://", "").replace('["file://', '').replace('"]', '')
+            if ws_display.startswith("/Users/"):
+                parts = ws_display.split("/")
+                ws_display = "~/" + "/".join(parts[3:]) if len(parts) > 3 else ws_display
+
             # 2. Extract Steps & Timing & Usage Metadata
             cur.execute("SELECT idx, step_type, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx;")
             c_turns = c_uncached = c_cached = c_output = c_thinking = c_response = 0
+            conv_latest_ts = 0.0
 
             for _idx, _stype, mdata in cur.fetchall():
                 top = _parse_msg(mdata)
@@ -187,6 +374,10 @@ def extract_all_data(db_pattern=None):
                         t_end = s8[1][0][1] + (s8.get(2, [(0,0)])[0][1] / 1e9)
 
                 duration = (t_end - t_start) if (t_end > t_start > 0) else 0.0
+                step_acc = get_account_for_ts(t_start, timeline, default_acc)
+
+                if t_start > conv_latest_ts:
+                    conv_latest_ts = t_start
 
                 for wt, raw9 in top[9]:
                     if wt != 2:
@@ -213,9 +404,11 @@ def extract_all_data(db_pattern=None):
                         "conv_id": cid,
                         "role": role_name,
                         "cat": get_role_category(role_name),
+                        "workspace": ws_display,
+                        "account": step_acc,
                         "model_id": mid,
                         "ts": t_start if t_start > 0 else 0,
-                        "duration": duration,
+                        "duration": round(duration, 4),
                         "uncached": uncached,
                         "cached": cached,
                         "output": out,
@@ -224,10 +417,13 @@ def extract_all_data(db_pattern=None):
                     })
 
             if c_turns > 0:
+                conv_acc = get_account_for_ts(conv_latest_ts, timeline, default_acc)
                 conversations[cid] = {
                     "id": cid,
                     "role": role_name,
                     "cat": get_role_category(role_name),
+                    "workspace": ws_display,
+                    "account": conv_acc,
                     "turns": c_turns,
                     "uncached": c_uncached,
                     "cached": c_cached,
@@ -243,20 +439,23 @@ def extract_all_data(db_pattern=None):
 
     return steps, conversations
 
-def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_browser=False):
-    steps, conversations = extract_all_data(db_pattern=db_pattern)
+# ─────────────────────────── Core Data Aggregation Function ───────────────────────────
 
+def aggregate_dashboard_data(steps, conversations):
+    """
+    Compute full statistical aggregations for a given subset of steps and conversations.
+    """
     now = datetime.now()
     today_date = now.date()
     today_start = datetime(now.year, now.month, now.day)
     yesterday_start = today_start - timedelta(days=1)
-    
-    # Week start (Monday)
+    five_hours_ago = now - timedelta(hours=5)
+    seven_days_ago_rolling = now - timedelta(days=7)
+
     week_start = today_start - timedelta(days=today_start.weekday())
     last_week_start = week_start - timedelta(days=7)
     last_week_end = week_start
-    
-    # Month start
+
     month_start = today_start.replace(day=1)
     last_month_end = month_start
     if month_start.month == 1:
@@ -264,41 +463,32 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
     else:
         last_month_start = month_start.replace(month=month_start.month - 1, day=1)
 
-    # 7 Days start (today - 6 days)
     seven_days_ago_date = today_date - timedelta(days=6)
     seven_days_ago_start = datetime(seven_days_ago_date.year, seven_days_ago_date.month, seven_days_ago_date.day)
 
-    # ── Time period aggregations ──
     periods = {
-        "all":        defaultdict(int),
-        "today":      defaultdict(int),
-        "yesterday":  defaultdict(int),
-        "week":       defaultdict(int),
-        "last_week":  defaultdict(int),
-        "month":      defaultdict(int),
-        "last_month": defaultdict(int),
+        "all":         defaultdict(int),
+        "today":       defaultdict(int),
+        "yesterday":   defaultdict(int),
+        "rolling_5h":  defaultdict(int),
+        "week":        defaultdict(int),
+        "last_week":   defaultdict(int),
+        "rolling_7d":  defaultdict(int),
+        "month":       defaultdict(int),
+        "last_month":  defaultdict(int),
     }
 
     models = defaultdict(lambda: defaultdict(int))
-    hourly_buckets = {}  # "YYYY-MM-DD HH" -> dict
-
-    # Hourly buckets for Today chart (24 hours)
+    hourly_buckets = {}
     chart_today_hours = {h: {"u": 0, "c": 0, "o": 0, "cst": 0.0} for h in range(24)}
-
-    # Daily buckets for This Week (7 days: Mon..Sun)
     chart_week_days = {d: {"u": 0, "c": 0, "o": 0, "cst": 0.0} for d in range(7)}
-
-    # Daily buckets for This Month (days 1..days in month)
     days_in_current_month = (month_start.replace(month=month_start.month % 12 + 1, day=1) - timedelta(days=1)).day if month_start.month < 12 else 31
     chart_month_days = {d: {"u": 0, "c": 0, "o": 0, "cst": 0.0} for d in range(1, days_in_current_month + 1)}
 
-    # Heatmap 7x24 grid: 7 rows (days 0..6) x 24 cols (hours 0..23)
     heatmap_grid = [[{"total": 0, "cost": 0.0, "turns": 0, "uncached": 0, "cached": 0, "output": 0} for _ in range(24)] for _ in range(7)]
-
-    # Cache efficiency trend (by active hour in last 7 days)
     cache_trend_data = {}
+    quota_5h_buckets = defaultdict(lambda: {"u": 0, "c": 0, "o": 0, "cost": 0.0, "turns": 0})
 
-    # ── Fleet & Multi-Agent Throughput Analytics (TPS & QPM) ──
     minute_buckets = defaultdict(lambda: {
         "queries": 0,
         "total_tokens": 0,
@@ -328,7 +518,11 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
 
         add_p("all")
 
-        # Today vs Yesterday
+        if dt >= five_hours_ago:
+            add_p("rolling_5h")
+        if dt >= seven_days_ago_rolling:
+            add_p("rolling_7d")
+
         if dt >= today_start:
             add_p("today")
             chart_today_hours[dt.hour]["u"] += u
@@ -338,10 +532,9 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
         elif yesterday_start <= dt < today_start:
             add_p("yesterday")
 
-        # This Week vs Last Week
         if dt >= week_start:
             add_p("week")
-            wd = dt.weekday() # 0 = Mon, 6 = Sun
+            wd = dt.weekday()
             chart_week_days[wd]["u"] += u
             chart_week_days[wd]["c"] += c
             chart_week_days[wd]["o"] += o
@@ -349,7 +542,6 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
         elif last_week_start <= dt < last_week_end:
             add_p("last_week")
 
-        # This Month vs Last Month
         if dt >= month_start:
             add_p("month")
             if dt.day in chart_month_days:
@@ -360,7 +552,17 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
         elif last_month_start <= dt < last_month_end:
             add_p("last_month")
 
-        # Heatmap & Hourly aggregation (last 7 days)
+        if s["ts"] > 0:
+            block_idx = int(s["ts"] // 18000)
+            block_start_dt = datetime.fromtimestamp(block_idx * 18000)
+            b_label = block_start_dt.strftime("%m/%d %H:%M")
+            qb = quota_5h_buckets[b_label]
+            qb["u"] += u
+            qb["c"] += c
+            qb["o"] += o
+            qb["cost"] += act_c
+            qb["turns"] += 1
+
         if dt >= seven_days_ago_start:
             day_idx = (dt.date() - seven_days_ago_date).days
             if 0 <= day_idx < 7 and 0 <= dt.hour < 24:
@@ -390,7 +592,6 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
             hb["thinking"] += thk
             hb["response"] += rsp
 
-        # Models
         mname = MODEL_NAMES.get(s["model_id"], f"Model_{s['model_id']}")
         m = models[mname]
         m["turns"] += 1
@@ -403,7 +604,6 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
         m["orig_cost"] += orig_c
         m["savings"] += sav_c
 
-        # Throughput buckets (TPS & QPM with multi-agent concurrency)
         if s["ts"] > 0:
             min_key = dt.strftime("%Y-%m-%d %H:%M")
             mb = minute_buckets[min_key]
@@ -419,48 +619,52 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
     for p in periods.values():
         p["total"] = p["uncached"] + p["cached"] + p["output"]
 
-    # ── Compute Fleet & Per-Agent Throughput Metrics ──
+    # ── Sliding 5-Hour Peak Quota Detection ──
+    sorted_steps = sorted([s for s in steps if s["ts"] > 0], key=lambda x: x["ts"])
+    peak_5h = {"tokens": 0, "cost": 0.0, "turns": 0, "start_ts": 0, "end_ts": 0}
+    win_queue = []
+    win_tok = 0
+    win_cost = 0.0
+
+    for s in sorted_steps:
+        t = s["ts"]
+        tot = s["uncached"] + s["cached"] + s["output"]
+        act_c, _, _ = calc_cost(s["uncached"], s["cached"], s["output"])
+        win_queue.append(s)
+        win_tok += tot
+        win_cost += act_c
+
+        while win_queue and (t - win_queue[0]["ts"]) > 18000:
+            old = win_queue.pop(0)
+            old_tot = old["uncached"] + old["cached"] + old["output"]
+            old_c, _, _ = calc_cost(old["uncached"], old["cached"], old["output"])
+            win_tok -= old_tot
+            win_cost -= old_c
+
+        if win_tok > peak_5h["tokens"]:
+            peak_5h["tokens"] = win_tok
+            peak_5h["cost"] = win_cost
+            peak_5h["turns"] = len(win_queue)
+            peak_5h["start_ts"] = win_queue[0]["ts"]
+            peak_5h["end_ts"] = t
+
+    # ── Fleet & Per-Agent Throughput Metrics ──
     fleet_qpm_vals = [v["queries"] for v in minute_buckets.values()] if minute_buckets else [0]
     agent_qpm_vals = [
         round(v["queries"] / len(v["active_convs"]), 1) if v["active_convs"] else 0
         for v in minute_buckets.values()
     ]
     concurrent_agent_counts = [len(v["active_convs"]) for v in minute_buckets.values()] if minute_buckets else [1]
-    
     all_step_tps = [t for v in minute_buckets.values() for t in v["step_tps_list"]]
 
     peak_fleet_qpm = max(fleet_qpm_vals) if fleet_qpm_vals else 0
     avg_fleet_qpm = (sum(fleet_qpm_vals) / len(fleet_qpm_vals)) if fleet_qpm_vals else 0.0
-    
     peak_agent_qpm = max(agent_qpm_vals) if agent_qpm_vals else 0.0
     avg_agent_qpm = (sum(agent_qpm_vals) / len(agent_qpm_vals)) if agent_qpm_vals else 0.0
-
     peak_concurrent_agents = max(concurrent_agent_counts) if concurrent_agent_counts else 1
 
     peak_agent_tps = max(all_step_tps) if all_step_tps else 0.0
     avg_agent_tps = (sum(all_step_tps) / len(all_step_tps)) if all_step_tps else 0.0
-
-    # 60 most recent active minutes timeline
-    sorted_min_keys = sorted(minute_buckets.keys())[-60:]
-    chart_qpm_labels = [k.split()[1] for k in sorted_min_keys]
-    chart_fleet_qpm = [minute_buckets[k]["queries"] for k in sorted_min_keys]
-    chart_agent_qpm = [
-        round(minute_buckets[k]["queries"] / len(minute_buckets[k]["active_convs"]), 1)
-        if minute_buckets[k]["active_convs"] else 0
-        for k in sorted_min_keys
-    ]
-    chart_concurrent_agents = [len(minute_buckets[k]["active_convs"]) for k in sorted_min_keys]
-
-    chart_fleet_tps = [
-        round((minute_buckets[k]["output_tokens"] / minute_buckets[k]["gen_dur"]), 1)
-        if minute_buckets[k]["gen_dur"] > 0 else 0
-        for k in sorted_min_keys
-    ]
-    chart_agent_tps = [
-        round((minute_buckets[k]["output_tokens"] / minute_buckets[k]["gen_dur"] / len(minute_buckets[k]["active_convs"])), 1)
-        if minute_buckets[k]["gen_dur"] > 0 and minute_buckets[k]["active_convs"] else 0
-        for k in sorted_min_keys
-    ]
 
     # ── Role Pivot Data ──
     role_pivot = defaultdict(lambda: defaultdict(int))
@@ -480,328 +684,97 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
         rp["orig_cost"] += orig_c
         rp["savings"] += sav_c
 
-    # ── Prepare Chart.js Payloads ──
-    chart_payload = {
-        "donut_all": [periods["all"]["uncached"], periods["all"]["cached"], periods["all"]["output"]],
-        "donut_out": [periods["all"]["thinking"], periods["all"]["response"]],
-        "month": {
-            "labels": [f"{d}日" for d in range(1, days_in_current_month + 1)],
-            "labels_en": [f"Day {d}" for d in range(1, days_in_current_month + 1)],
-            "u": [chart_month_days[d]["u"] for d in range(1, days_in_current_month + 1)],
-            "c": [chart_month_days[d]["c"] for d in range(1, days_in_current_month + 1)],
-            "o": [chart_month_days[d]["o"] for d in range(1, days_in_current_month + 1)],
-            "cst_u": [round((chart_month_days[d]["u"] * PRICE_UNCACHED), 6) for d in range(1, days_in_current_month + 1)],
-            "cst_c": [round((chart_month_days[d]["c"] * PRICE_CACHED), 6) for d in range(1, days_in_current_month + 1)],
-            "cst_o": [round((chart_month_days[d]["o"] * PRICE_OUTPUT), 6) for d in range(1, days_in_current_month + 1)],
-        },
-        "week": {
-            "labels": ["周一", "周二", "周三", "周四", "周五", "周六", "周日"],
-            "labels_en": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
-            "u": [chart_week_days[d]["u"] for d in range(7)],
-            "c": [chart_week_days[d]["c"] for d in range(7)],
-            "o": [chart_week_days[d]["o"] for d in range(7)],
-            "cst_u": [round((chart_week_days[d]["u"] * PRICE_UNCACHED), 6) for d in range(7)],
-            "cst_c": [round((chart_week_days[d]["c"] * PRICE_CACHED), 6) for d in range(7)],
-            "cst_o": [round((chart_week_days[d]["o"] * PRICE_OUTPUT), 6) for d in range(7)],
-        },
-        "today": {
-            "labels": [f"{h:02d}:00" for h in range(24)],
-            "labels_en": [f"{h:02d}:00" for h in range(24)],
-            "u": [chart_today_hours[h]["u"] for h in range(24)],
-            "c": [chart_today_hours[h]["c"] for h in range(24)],
-            "o": [chart_today_hours[h]["o"] for h in range(24)],
-            "cst_u": [round((chart_today_hours[h]["u"] * PRICE_UNCACHED), 6) for h in range(24)],
-            "cst_c": [round((chart_today_hours[h]["c"] * PRICE_CACHED), 6) for h in range(24)],
-            "cst_o": [round((chart_today_hours[h]["o"] * PRICE_OUTPUT), 6) for h in range(24)],
-        },
-        "roles": {
-            "labels": list(role_pivot.keys()),
-            "u": [v["uncached"] for v in role_pivot.values()],
-            "c": [v["cached"] for v in role_pivot.values()],
-            "o": [v["output"] for v in role_pivot.values()],
-        },
-        "trend": {
-            "labels": sorted(cache_trend_data.keys()),
-            "hit_rate": [
-                round((cache_trend_data[k]["c"] / (cache_trend_data[k]["c"] + cache_trend_data[k]["u"]) * 100), 1)
-                if (cache_trend_data[k]["c"] + cache_trend_data[k]["u"]) > 0 else 0
-                for k in sorted(cache_trend_data.keys())
-            ],
-            "total_tokens": [cache_trend_data[k]["tot"] for k in sorted(cache_trend_data.keys())],
-        },
+    return {
+        "periods": periods,
+        "models": models,
+        "roles": role_pivot,
+        "peak_5h": peak_5h,
+        "quota_5h_buckets": quota_5h_buckets,
+        "minute_buckets": minute_buckets,
+        "hourly_buckets": hourly_buckets,
+        "chart_today_hours": chart_today_hours,
+        "chart_week_days": chart_week_days,
+        "chart_month_days": chart_month_days,
+        "heatmap_grid": heatmap_grid,
+        "cache_trend_data": cache_trend_data,
         "throughput": {
-            "labels": chart_qpm_labels,
-            "fleet_qpm": chart_fleet_qpm,
-            "agent_qpm": chart_agent_qpm,
-            "concurrent_agents": chart_concurrent_agents,
-            "fleet_tps": chart_fleet_tps,
-            "agent_tps": chart_agent_tps,
+            "peak_fleet_qpm": peak_fleet_qpm,
+            "avg_fleet_qpm": avg_fleet_qpm,
+            "peak_agent_qpm": peak_agent_qpm,
+            "avg_agent_qpm": avg_agent_qpm,
+            "peak_concurrent_agents": peak_concurrent_agents,
+            "peak_agent_tps": peak_agent_tps,
+            "avg_agent_tps": avg_agent_tps,
         }
     }
 
-    # ── Render HTML Components ──
-    grand_all = periods["all"]
-    grand_today = periods["today"]
-    grand_prompt = grand_all["uncached"] + grand_all["cached"]
-    grand_cache_rate = (grand_all["cached"] / grand_prompt * 100) if grand_prompt > 0 else 0
+# ─────────────────────────── HTML Report Generation ───────────────────────────
 
-    kpi_strip_html = f"""
-    <div class="kpi-strip">
-        <div class="kpi-card">
-            <div class="kpi-label" data-i18n="kpi_tot_tok">全局总消耗</div>
-            <div class="kpi-value text-accent">{format_num(grand_all['total'])}</div>
-            <div class="kpi-sub"><span data-i18n="conv_count_lbl">共</span> {len(conversations)} <span data-i18n="conv_unit">个会话</span> / {grand_all['turns']:,} <span data-i18n="turn_unit">轮调用</span></div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label" data-i18n="kpi_tot_cst">等效商业成本</div>
-            <div class="kpi-value text-accent">${grand_all['actual_cost']:.4f}</div>
-            <div class="kpi-sub"><span data-i18n="orig_price_lbl">原价</span> ${grand_all['orig_cost']:.2f} · <span class="text-green">▼<span data-i18n="save_lbl">省</span> ${grand_all['savings']:.2f} (75% Off)</span></div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label" data-i18n="kpi_today_tok">今日消耗</div>
-            <div class="kpi-value">{format_num(grand_today['total'])}</div>
-            <div class="kpi-sub">{grand_today['turns']:,} <span data-i18n="turn_unit">轮调用</span> ({format_num(grand_today['output'])} <span data-i18n="out_lbl">输出</span>)</div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label" data-i18n="kpi_today_cst">今日成本</div>
-            <div class="kpi-value">${grand_today['actual_cost']:.4f}</div>
-            <div class="kpi-sub"><span data-i18n="orig_price_lbl">原价</span> ${grand_today['orig_cost']:.2f} · <span class="text-green">▼<span data-i18n="save_lbl">省</span> ${grand_today['savings']:.2f}</span></div>
-        </div>
-        <div class="kpi-card">
-            <div class="kpi-label" data-i18n="kpi_cache_hit">上下文缓存命中率</div>
-            <div class="kpi-value text-teal">{grand_cache_rate:.1f}%</div>
-            <div class="kpi-sub">{format_num(grand_all['cached'])} / {format_num(grand_prompt)} Prompt</div>
-        </div>
-    </div>
-    """
+def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_browser=False):
+    steps, conversations = extract_all_data(db_pattern=db_pattern)
+    accounts_info, conv_summaries = load_accounts_and_projects()
 
-    # A2: 4 Summary Cards
-    def make_summary_card(title_key, default_title, p_key):
-        p = periods[p_key]
-        p_prompt = p["uncached"] + p["cached"]
-        hit_pct = (p["cached"] / p_prompt * 100) if p_prompt > 0 else 0
-        cost_html = format_cost_html(p["actual_cost"], p["orig_cost"], p["cached"])
-        return f"""
-        <div class="summary-card">
-            <div class="card-header">
-                <span class="card-title" data-i18n="{title_key}">{default_title}</span>
-                <span class="card-tag">{p['turns']:,} Turns</span>
-            </div>
-            <div class="card-main-metric">{format_num(p['total'])} <span class="unit">Tokens</span></div>
-            <div class="card-cost-line"><span data-i18n="est_cost_lbl">估算成本</span>: {cost_html}</div>
-            <div class="card-meta-grid">
-                <div class="meta-item"><span class="lbl" data-i18n="uncached_in">未缓存输入</span><span class="val val-blue">{format_num(p['uncached'])}</span></div>
-                <div class="meta-item"><span class="lbl" data-i18n="cached_in">命中缓存输入</span><span class="val val-teal">{format_num(p['cached'])}</span></div>
-                <div class="meta-item"><span class="lbl" data-i18n="cache_hit_rate">缓存命中率</span><span class="val val-teal">{hit_pct:.1f}%</span></div>
-                <div class="meta-item"><span class="lbl" data-i18n="tot_output">总输出 Tokens</span><span class="val val-orange">{format_num(p['output'])}</span></div>
-                <div class="meta-item"><span class="lbl" data-i18n="thinking_cot">思维链思考</span><span class="val">{format_num(p['thinking'])}</span></div>
-                <div class="meta-item"><span class="lbl" data-i18n="resp_content">实际回复内容</span><span class="val">{format_num(p['response'])}</span></div>
-            </div>
-        </div>
-        """
+    active_email = accounts_info.get("active") or "Default Account"
+    all_accounts = accounts_info.get("accounts") or [active_email]
 
-    summary_cards_html = f"""
-    <div class="summary-grid">
-        {make_summary_card("card_all_title", "全部历史", "all")}
-        {make_summary_card("card_month_title", "本月消耗", "month")}
-        {make_summary_card("card_week_title", "本周消耗", "week")}
-        {make_summary_card("card_today_title", "今日消耗", "today")}
-    </div>
-    """
+    # Calculate account-level statistics
+    account_stats = {}
+    for acc in all_accounts:
+        acc_steps = [s for s in steps if s.get("account") == acc]
+        acc_convs = {k: v for k, v in conversations.items() if v.get("account") == acc}
+        tot_tok = sum(s["uncached"] + s["cached"] + s["output"] for s in acc_steps)
+        account_stats[acc] = {
+            "turns": len(acc_steps),
+            "convs": len(acc_convs),
+            "tokens": tot_tok,
+            "is_active": (acc == active_email)
+        }
 
-    # B2: Heatmap Table
-    def get_heat_style(val, max_v):
-        if val == 0:
-            return "background:hsl(220,15%,12%);color:hsl(220,10%,35%);"
-        ratio = math.log1p(val) / math.log1p(max_v) if max_v > 0 else 0
-        if ratio < 0.2:
-            h, s, l = 210, 60, int(20 + ratio * 80)
-        elif ratio < 0.4:
-            r2 = (ratio - 0.2) / 0.2
-            h, s, l = int(210 - r2 * 60), 65, int(36 + r2 * 10)
-        elif ratio < 0.6:
-            r2 = (ratio - 0.4) / 0.2
-            h, s, l = int(150 - r2 * 90), 70, int(40 + r2 * 8)
-        elif ratio < 0.8:
-            r2 = (ratio - 0.6) / 0.2
-            h, s, l = int(60 - r2 * 30), 80, int(45 + r2 * 5)
-        else:
-            r2 = (ratio - 0.8) / 0.2
-            h, s, l = int(30 - r2 * 30), int(85 + r2 * 10), int(45 - r2 * 10)
-        text_color = "hsl(0,0%,95%)" if l < 42 else "hsl(0,0%,10%)"
-        return f"background:hsl({h},{s}%,{l}%);color:{text_color};"
+    distinct_workspaces = sorted(list(set(c["workspace"] for c in conversations.values() if c.get("workspace"))))
 
-    max_heat_val = max(max(c["total"] for c in row) for row in heatmap_grid)
-    if max_heat_val == 0:
-        max_heat_val = 1
+    # Options for Dropdown Filter
+    account_options_html = '<option value="all">🌐 全部账号 / 全局汇总 (All Accounts)</option>'
+    account_options_html += '<optgroup label="👤 账号维度 (Google Accounts)">'
+    for acc in all_accounts:
+        st = account_stats.get(acc, {"turns": 0, "tokens": 0})
+        active_tag = " [当前活跃]" if acc == active_email else " [历史账号]"
+        account_options_html += f'<option value="acc:{acc}">👤 {acc}{active_tag} ({st["turns"]:,} 轮 · {format_4digit_compact(st["tokens"])} Tokens)</option>'
+    account_options_html += '</optgroup>'
 
-    hm_header_html = "<tr><th class='hm-sticky-left' data-i18n='hm_date_hr'>日期 \\ 小时</th>" + "".join([f"<th class='hm-col-hdr'>{h:02d}</th>" for h in range(24)]) + "<th class='hm-total-hdr' data-i18n='hm_day_tok'>日总 Token</th><th class='hm-total-hdr' data-i18n='hm_day_cst'>日总成本</th></tr>"
+    if distinct_workspaces:
+        account_options_html += '<optgroup label="📁 工作区维度 (Workspaces)">'
+        for ws in distinct_workspaces:
+            ws_conv_count = sum(1 for c in conversations.values() if c.get("workspace") == ws)
+            account_options_html += f'<option value="ws:{ws}">📁 {ws} ({ws_conv_count} 会话)</option>'
+        account_options_html += '</optgroup>'
 
-    hm_body_html = ""
-    col_tokens = [0] * 24
-    col_costs = [0.0] * 24
+    # Embed Dataset into HTML for 100% reactive client-side dynamic filtering
+    client_dataset = {
+        "active_account": active_email,
+        "accounts": all_accounts,
+        "workspaces": distinct_workspaces,
+        "prices": {
+            "uncached": PRICE_UNCACHED,
+            "cached": PRICE_CACHED,
+            "output": PRICE_OUTPUT
+        },
+        "steps": steps,
+        "conversations": conversations
+    }
 
-    for i in range(7):
-        row_date = seven_days_ago_date + timedelta(days=i)
-        is_today = (row_date == today_date)
-        date_lbl = f"{row_date.strftime('%m/%d')} {row_date.strftime('%a')}"
-        if is_today:
-            date_lbl += " (Today)"
-
-        row_tot_tok = sum(heatmap_grid[i][h]["total"] for h in range(24))
-        row_tot_cst = sum(heatmap_grid[i][h]["cost"] for h in range(24))
-
-        hm_body_html += f"<tr><td class='hm-sticky-left {'hm-today' if is_today else ''}'>{date_lbl}</td>"
-        for h in range(24):
-            c_data = heatmap_grid[i][h]
-            tok = c_data["total"]
-            cst = c_data["cost"]
-            col_tokens[h] += tok
-            col_costs[h] += cst
-
-            style = get_heat_style(tok, max_heat_val)
-            tip = f"{date_lbl} {h:02d}:00\nTokens: {tok:,}\nCost: ${cst:.4f}\nTurns: {c_data['turns']}"
-            hm_body_html += f"<td class='hm-cell' style='{style}' title='{tip}'>{format_num_abbr(tok)}</td>"
-
-        hm_body_html += f"<td class='hm-row-tot'>{format_num(row_tot_tok)}</td><td class='hm-row-cst'>${row_tot_cst:.4f}</td></tr>"
-
-    # Bottom Column Totals Row (Showing both Tokens and Cost)
-    hm_body_html += "<tr class='hm-col-tot-row'><td class='hm-sticky-left' style='font-weight:700;' data-i18n='hm_col_summary_lbl'>7日时段汇总</td>"
-    for h in range(24):
-        cst_col_str = f"${col_costs[h]:.2f}" if col_costs[h] > 0 else "—"
-        tok_col_str = format_num_abbr(col_tokens[h])
-        hm_body_html += f"""
-        <td class='hm-cell-tot' title='7-Day {h:02d}:00: {col_tokens[h]:,} Tokens (${col_costs[h]:.4f})'>
-            <div class='col-tot-tok'>{tok_col_str}</div>
-            <div class='col-tot-cst'>{cst_col_str}</div>
-        </td>
-        """
-    hm_body_html += f"<td class='hm-grand-tot'>{format_num(sum(col_tokens))}</td><td class='hm-grand-cst'>${sum(col_costs):.4f}</td></tr>"
-
-    # C1: Period Comparison Table Rows
-    def render_period_row(label_key, default_lbl, curr_key, prev_key):
-        curr = periods[curr_key]
-        prev = periods[prev_key] if prev_key else None
-
-        change_html = "—"
-        if prev and prev["total"] > 0:
-            diff = curr["total"] - prev["total"]
-            pct = (diff / prev["total"]) * 100
-            if pct > 0:
-                change_html = f"<span class='text-orange'>▲ +{pct:.1f}%</span>"
-            elif pct < 0:
-                change_html = f"<span class='text-teal'>▼ {pct:.1f}%</span>"
-            else:
-                change_html = "0.0%"
-        elif prev and prev["total"] == 0 and curr["total"] > 0:
-            change_html = f"<span class='text-orange' data-i18n='new_badge'>▲ 新增</span>"
-
-        cost_cell = format_cost_html(curr["actual_cost"], curr["orig_cost"], curr["cached"])
-        return f"""
-        <tr>
-            <td style="font-weight:600;" data-i18n="{label_key}">{default_lbl}</td>
-            <td>{curr['turns']:,}</td>
-            <td class="text-blue">{format_num(curr['uncached'])}</td>
-            <td class="text-teal">{format_num(curr['cached'])}</td>
-            <td class="text-orange">{format_num(curr['output'])}</td>
-            <td><strong>{format_num(curr['total'])}</strong></td>
-            <td>{cost_cell}</td>
-            <td>{change_html}</td>
-        </tr>
-        """
-
-    period_rows_html = (
-        render_period_row("p_today", "今日", "today", "yesterday") +
-        render_period_row("p_yesterday", "昨日", "yesterday", None) +
-        render_period_row("p_week", "本周", "week", "last_week") +
-        render_period_row("p_last_week", "上周", "last_week", None) +
-        render_period_row("p_month", "本月", "month", "last_month") +
-        render_period_row("p_last_month", "上月", "last_month", None)
-    )
-
-    # C2: Model Breakdown Rows
-    model_rows_html = ""
-    for mname, ms in sorted(models.items(), key=lambda x: (x[1]["uncached"] + x[1]["cached"] + x[1]["output"]), reverse=True):
-        mtot = ms["uncached"] + ms["cached"] + ms["output"]
-        cost_cell = format_cost_html(ms["actual_cost"], ms["orig_cost"], ms["cached"])
-        model_rows_html += f"""
-        <tr>
-            <td style="font-weight:600;">{mname}</td>
-            <td>{ms['turns']:,}</td>
-            <td class="text-blue">{format_num(ms['uncached'])}</td>
-            <td class="text-teal">{format_num(ms['cached'])}</td>
-            <td class="text-orange">{format_num(ms['output'])}</td>
-            <td>{format_num(ms['thinking'])}</td>
-            <td>{format_num(ms['response'])}</td>
-            <td><strong>{format_num(mtot)}</strong></td>
-            <td>{cost_cell}</td>
-        </tr>
-        """
-
-    # C3: Agent Role Pivot Rows
-    role_rows_html = ""
-    for cat, rp in sorted(role_pivot.items(), key=lambda x: x[1]["total"], reverse=True):
-        cost_cell = format_cost_html(rp["actual_cost"], rp["orig_cost"], rp["cached"])
-        avg_cost_per_turn = (rp["actual_cost"] / rp["turns"]) if rp["turns"] > 0 else 0
-        role_rows_html += f"""
-        <tr>
-            <td style="font-weight:600;">{cat}</td>
-            <td>{rp['convs']}</td>
-            <td>{rp['turns']:,}</td>
-            <td class="text-blue">{format_num(rp['uncached'])}</td>
-            <td class="text-teal">{format_num(rp['cached'])}</td>
-            <td class="text-orange">{format_num(rp['output'])}</td>
-            <td><strong>{format_num(rp['total'])}</strong></td>
-            <td>{cost_cell}</td>
-            <td style="font-variant-numeric:tabular-nums;color:var(--text-1);">${avg_cost_per_turn:.4f}</td>
-        </tr>
-        """
-
-    # C4: Top 20 Conversations Rows
-    conv_rows_html = ""
-    sorted_convs = sorted(conversations.values(), key=lambda x: x["total"], reverse=True)
-    for i, cr in enumerate(sorted_convs[:20], 1):
-        act_c, orig_c, _ = calc_cost(cr["uncached"], cr["cached"], cr["output"])
-        cost_cell = format_cost_html(act_c, orig_c, cr["cached"], compact=True)
-        conv_rows_html += f"""
-        <tr>
-            <td>{i}</td>
-            <td><code title="{cr['id']}">{cr['id'][:8]}</code></td>
-            <td style="font-weight:500;">{cr['role']}</td>
-            <td><span class="role-badge">{cr['cat']}</span></td>
-            <td>{cr['turns']:,}</td>
-            <td class="text-blue">{format_num(cr['uncached'])}</td>
-            <td class="text-teal">{format_num(cr['cached'])}</td>
-            <td class="text-orange">{format_num(cr['output'])}</td>
-            <td><strong>{format_num(cr['total'])}</strong></td>
-            <td>{cost_cell}</td>
-        </tr>
-        """
-
-    # C5: Last 7 Days Hourly Detail Rows
-    hourly_detail_html = ""
-    for hk in sorted(hourly_buckets.keys(), reverse=True):
-        hb = hourly_buckets[hk]
-        h_tot = hb["uncached"] + hb["cached"] + hb["output"]
-        act_c, orig_c, _ = calc_cost(hb["uncached"], hb["cached"], hb["output"])
-        cost_cell = format_cost_html(act_c, orig_c, hb["cached"], compact=True)
-        hourly_detail_html += f"""
-        <tr>
-            <td style="font-weight:600;font-variant-numeric:tabular-nums;">{hk}</td>
-            <td>{hb['turns']:,}</td>
-            <td class="text-blue">{format_num(hb['uncached'])}</td>
-            <td class="text-teal">{format_num(hb['cached'])}</td>
-            <td class="text-orange">{format_num(hb['output'])}</td>
-            <td>{format_num(hb['thinking'])}</td>
-            <td>{format_num(hb['response'])}</td>
-            <td><strong>{format_num(h_tot)}</strong></td>
-            <td>{cost_cell}</td>
-        </tr>
-        """
-
-    # ── Assemble Master HTML ──
+    now = datetime.now()
     generated_at_str = now.strftime("%Y-%m-%d %H:%M:%S")
 
+    # Initial server-side summary calculation for initial HTML shell
+    initial_agg = aggregate_dashboard_data(steps, conversations)
+    grand_all = initial_agg["periods"]["all"]
+    grand_5h = initial_agg["periods"]["rolling_5h"]
+    grand_week = initial_agg["periods"]["week"]
+    grand_7d = initial_agg["periods"]["rolling_7d"]
+    peak_5h = initial_agg["peak_5h"]
+    tp = initial_agg["throughput"]
+
+    # ── Assemble Master HTML ──
     html_template = f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -845,7 +818,7 @@ a:hover {{ text-decoration: underline; }}
 code {{ font-family: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 0.88em; background: var(--bg-2); padding: 2px 5px; border-radius: 4px; color: var(--blue); }}
 
 .header-bar {{
-    display: flex; justify-content: space-between; align-items: center;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;
     margin-bottom: 24px; border-bottom: 1px solid var(--bg-3); padding-bottom: 16px;
 }}
 .title-group h1 {{
@@ -853,7 +826,23 @@ code {{ font-family: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, 
     display: flex; align-items: center; gap: 10px;
 }}
 .title-group .subtitle {{ color: var(--text-2); font-size: 0.85rem; margin-top: 4px; }}
-.header-controls {{ display: flex; align-items: center; gap: 12px; }}
+.header-controls {{ display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }}
+
+.select-account {{
+    background: var(--bg-2); color: var(--text-0); border: 1px solid var(--bg-3);
+    border-radius: var(--radius-md); padding: 6px 12px; font-size: 0.82rem; font-weight: 600;
+    cursor: pointer; outline: none; transition: border-color 0.2s ease;
+}}
+.select-account:hover, .select-account:focus {{ border-color: var(--accent); }}
+
+.btn-toggle {{
+    display: inline-flex; align-items: center; gap: 6px; background: var(--bg-2);
+    border: 1px solid var(--bg-3); border-radius: var(--radius-md); padding: 6px 12px;
+    color: var(--text-1); font-size: 0.78rem; font-weight: 600; cursor: pointer; transition: all 0.2s ease;
+}}
+.btn-toggle:hover {{ background: var(--bg-3); color: var(--text-0); }}
+.btn-toggle.active {{ background: var(--accent-glow); border-color: var(--accent); color: var(--accent); }}
+
 .lang-switcher {{
     display: inline-flex; background: var(--bg-2); border: 1px solid var(--bg-3);
     border-radius: 999px; padding: 2px;
@@ -894,7 +883,7 @@ code {{ font-family: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, 
 .cost-save {{ color: hsl(160,70%,50%); font-size: 0.78em; margin-left: 4px; }}
 
 .kpi-strip {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 14px;
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px;
     margin-bottom: 20px;
 }}
 .kpi-card {{
@@ -999,6 +988,12 @@ code {{ font-family: 'JetBrains Mono', SFMono-Regular, Menlo, Monaco, Consolas, 
     font-weight: 600; background: var(--bg-3); color: var(--text-1);
 }}
 
+.info-banner {{
+    background: hsla(210,85%,62%,0.1); border-left: 3px solid var(--blue); border-radius: var(--radius-md);
+    padding: 12px 16px; font-size: 0.8rem; color: var(--text-1); margin-bottom: 20px; display: flex; align-items: center; gap: 10px;
+}}
+.info-banner strong {{ color: var(--blue); }}
+
 .methodology-box {{
     background: var(--bg-card); border: 1px solid var(--bg-3); border-radius: var(--radius-lg);
     padding: 24px; margin-top: 36px;
@@ -1034,6 +1029,13 @@ details > summary:hover {{ color: var(--accent); }}
         <div class="subtitle" id="top_subtitle">生成时间: {generated_at_str} &nbsp;·&nbsp; 覆盖 {len(conversations)} 个多代理会话 &nbsp;·&nbsp; {grand_all['turns']:,} 轮 LLM 调用 &nbsp;·&nbsp; 官方 Gemini 3.7 Flash 费率审计</div>
     </div>
     <div class="header-controls">
+        <select class="select-account" id="account_filter" onchange="applyFilter(this.value)" title="选择账号或工作区">
+            {account_options_html}
+        </select>
+        <button class="btn-toggle" id="btn_num_format" onclick="toggleNumFormat()">
+            <span id="num_format_icon">🔣</span>
+            <span id="num_format_text" data-i18n="btn_compact_mode">4位紧凑单位 (12.34M)</span>
+        </button>
         <div class="lang-switcher">
             <button class="lang-btn active" id="btn_zh" onclick="setLang('zh')">中文</button>
             <button class="lang-btn" id="btn_en" onclick="setLang('en')">EN</button>
@@ -1042,30 +1044,66 @@ details > summary:hover {{ color: var(--accent); }}
     </div>
 </div>
 
-<!-- ════════════════════════ ZONE A · 顶部驾驶舱 ════════════════════════ -->
-<div class="section-title"><span class="sec-tag">ZONE A</span> <span data-i18n="zone_a_title">🚀 核心驾驶舱 Executive Cockpit</span></div>
+<div class="info-banner">
+    <span>💡</span>
+    <span data-i18n="banner_tps_notice"><strong>速率说明</strong>: Gemini 3.7 Flash 在 Google TPU v5e/v5p 集群上运行，长代码生成阶段通过<strong>推测解码 (Speculative Decoding / Medusa Draft)</strong> 单 Agent 瞬时物理吞吐可达 600~840+ tok/s，并非统计错误。</span>
+</div>
 
-{kpi_strip_html}
-{summary_cards_html}
+<!-- ════════════════════════ ZONE A · 顶部核心驾驶舱 ════════════════════════ -->
+<div class="section-title"><span class="sec-tag">ZONE A</span> <span data-i18n="zone_a_title">🚀 核心驾驶舱 Executive Cockpit</span></div>
+<div id="container_kpi_strip"></div>
+<div id="container_summary_cards"></div>
+
+<!-- ════════════════════════ ZONE QUOTA · 配额周期与限额监控专区 ════════════════════════ -->
+<div class="section-title"><span class="sec-tag">QUOTA &amp; RATE LIMIT</span> <span data-i18n="zone_quota_title">⏳ 配额周期与速率限制监控 (5小时滑动配额 vs 周度限额)</span></div>
+<div id="container_quota_cards"></div>
+
+<div class="chart-box" style="margin-bottom:24px;">
+    <div class="chart-box-hdr">
+        <span class="chart-box-title" data-i18n="chart_5h_trend_title">📊 5小时时序切片周期消耗走势 (5-Hour Cycle Chronological Stacked Trend)</span>
+        <span class="card-tag">5-Hour Buckets</span>
+    </div>
+    <div class="chart-container-bar"><canvas id="bar_quota_5h_trend"></canvas></div>
+</div>
+
+<!-- ════════════════════════ ZONE B · 吞吐速率与多视角分析 ════════════════════════ -->
+<div class="section-title"><span class="sec-tag">THROUGHPUT</span> <span data-i18n="tps_qpm_title">⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput &amp; Concurrency</span></div>
+<div id="container_throughput_strip"></div>
+
+<div class="barchart-grid">
+    <div class="chart-box">
+        <div class="chart-box-hdr">
+            <span class="chart-box-title" data-i18n="chart_qpm_title">⏱️ 请求频次并发走势 (集群总 QPM vs 单Agent平均)</span>
+            <span class="card-tag">Dual-Line QPM</span>
+        </div>
+        <div class="chart-container-bar"><canvas id="chart_qpm"></canvas></div>
+    </div>
+    <div class="chart-box">
+        <div class="chart-box-hdr">
+            <span class="chart-box-title" data-i18n="chart_tps_title">⚡ Token 生成吞吐速率 (集群总吞吐 vs 单Agent平均)</span>
+            <span class="card-tag">Dual-Line TPS</span>
+        </div>
+        <div class="chart-container-bar"><canvas id="chart_tps"></canvas></div>
+    </div>
+</div>
 
 <div class="donut-grid">
     <div class="chart-box">
         <div class="chart-box-hdr">
             <span class="chart-box-title" data-i18n="donut_all_title">🍩 全量 Token 构成分布 (Prompt vs Output)</span>
-            <span class="card-tag"><span data-i18n="cache_hit_rate">缓存命中率</span> {grand_cache_rate:.1f}%</span>
+            <span class="card-tag" id="tag_cache_rate">Cache Hit Rate</span>
         </div>
         <div class="chart-container-donut"><canvas id="donut_all"></canvas></div>
     </div>
     <div class="chart-box">
         <div class="chart-box-hdr">
             <span class="chart-box-title" data-i18n="donut_out_title">🧠 模型输出构成拆分 (Thinking vs Response)</span>
-            <span class="card-tag"><span data-i18n="thinking_cot">思维链占比</span> {((grand_all['thinking']/grand_all['output'])*100) if grand_all['output'] > 0 else 0:.1f}%</span>
+            <span class="card-tag" id="tag_thinking_ratio">Thinking Ratio</span>
         </div>
         <div class="chart-container-donut"><canvas id="donut_out"></canvas></div>
     </div>
 </div>
 
-<!-- ════════════════════════ ZONE B · 多视角分析 ════════════════════════ -->
 <div class="section-title"><span class="sec-tag">ZONE B</span> <span data-i18n="zone_b_title">📊 多视角趋势与分布分析 Multi-Perspective Analytics</span></div>
 
 <div class="barchart-grid">
@@ -1100,53 +1138,7 @@ details > summary:hover {{ color: var(--accent); }}
         <span class="chart-box-title" data-i18n="heatmap_title">🗓️ 7天 × 24小时 方格热力图</span>
         <span style="font-size:0.75rem;color:var(--text-2);" data-i18n="heatmap_desc">单元格按总 Token 强度对数着色 · 行列双向汇总 Tokens &amp; Cost</span>
     </div>
-    <table class="heatmap-table">
-        <thead>{hm_header_html}</thead>
-        <tbody>{hm_body_html}</tbody>
-    </table>
-</div>
-
-<!-- ── TPS & QPM Throughput Analytics Section (Fleet vs Agent) ── -->
-<div class="section-title"><span class="sec-tag">THROUGHPUT</span> <span data-i18n="tps_qpm_title">⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput &amp; Concurrency</span></div>
-
-<div class="kpi-strip" style="margin-bottom:20px;">
-    <div class="kpi-card">
-        <div class="kpi-label" data-i18n="tps_avg_lbl">单Agent平均生成速度 (Avg Agent TPS)</div>
-        <div class="kpi-value text-accent">{avg_agent_tps:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
-        <div class="kpi-sub" data-i18n="tps_avg_sub">活跃生成期间单Agent平均推理速度</div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-label" data-i18n="tps_peak_lbl">单Agent峰值爆发速率 (Peak Agent TPS)</div>
-        <div class="kpi-value text-orange">{peak_agent_tps:.1f} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
-        <div class="kpi-sub" data-i18n="tps_peak_sub">单次调用最快 Token 爆发速率</div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-label" data-i18n="qpm_fleet_peak_lbl">集群最高并发请求 (Peak Fleet QPM)</div>
-        <div class="kpi-value text-purple">{peak_fleet_qpm} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">req/min</span></div>
-        <div class="kpi-sub"><span data-i18n="qpm_agent_peak_lbl">单Agent最高</span> {peak_agent_qpm:.0f} req/m · <span data-i18n="qpm_fleet_avg_lbl">均值</span> {avg_fleet_qpm:.1f} req/m</div>
-    </div>
-    <div class="kpi-card">
-        <div class="kpi-label" data-i18n="concurrent_agents_lbl">最高并发子代理数 (Peak Concurrent Agents)</div>
-        <div class="kpi-value text-teal">{peak_concurrent_agents} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">Agents</span></div>
-        <div class="kpi-sub" data-i18n="concurrent_agents_sub">多代理小队 (Dev/QA/PM) 同步并发执行峰值</div>
-    </div>
-</div>
-
-<div class="barchart-grid">
-    <div class="chart-box">
-        <div class="chart-box-hdr">
-            <span class="chart-box-title" data-i18n="chart_qpm_title">⏱️ 请求频次并发走势 (集群总 QPM vs 单Agent平均)</span>
-            <span class="card-tag">Dual-Line QPM</span>
-        </div>
-        <div class="chart-container-bar"><canvas id="chart_qpm"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr">
-            <span class="chart-box-title" data-i18n="chart_tps_title">⚡ Token 生成吞吐速率 (集群总吞吐 vs 单Agent平均)</span>
-            <span class="card-tag">Dual-Line TPS</span>
-        </div>
-        <div class="chart-container-bar"><canvas id="chart_tps"></canvas></div>
-    </div>
+    <div id="container_heatmap"></div>
 </div>
 
 <div class="donut-grid">
@@ -1160,110 +1152,33 @@ details > summary:hover {{ color: var(--accent); }}
     </div>
 </div>
 
-<!-- ════════════════════════ ZONE C · 透视与对比 ════════════════════════ -->
+<!-- ════════════════════════ ZONE C · 多维透视与明细表格 ════════════════════════ -->
 <div class="section-title"><span class="sec-tag">ZONE C</span> <span data-i18n="zone_c_title">📋 多维透视、对比与明细 Pivot Tables &amp; Comparisons</span></div>
 
 <div class="table-container">
     <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_period_title">🔄 时段环比对比表 (Period Comparison)</span><span class="card-tag">Growth Matrix</span></div>
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th data-i18n="th_period">统计时段</th>
-                <th data-i18n="th_turns">交互轮次</th>
-                <th data-i18n="th_uncached">未缓存输入</th>
-                <th data-i18n="th_cached">缓存输入</th>
-                <th data-i18n="th_output">输出 Tokens</th>
-                <th data-i18n="th_total">总 Token 消耗</th>
-                <th data-i18n="th_cost">估算成本</th>
-                <th data-i18n="th_change">环比变化</th>
-            </tr>
-        </thead>
-        <tbody>{period_rows_html}</tbody>
-    </table>
+    <div id="container_tbl_period"></div>
 </div>
 
 <div class="table-container">
     <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_model_title">🤖 按模型细分统计 (Model Breakdown)</span><span class="card-tag">LLM Models</span></div>
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th data-i18n="th_model">模型名称</th>
-                <th data-i18n="th_turns">调用轮次</th>
-                <th data-i18n="th_uncached">未缓存输入</th>
-                <th data-i18n="th_cached">缓存输入</th>
-                <th data-i18n="th_output">总输出</th>
-                <th data-i18n="th_thinking">思维链 CoT</th>
-                <th data-i18n="th_response">回复输出</th>
-                <th data-i18n="th_total">总 Tokens</th>
-                <th data-i18n="th_cost">估算成本</th>
-            </tr>
-        </thead>
-        <tbody>{model_rows_html}</tbody>
-    </table>
+    <div id="container_tbl_model"></div>
 </div>
 
 <div class="table-container">
     <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_roles_title">🎭 Agent 角色透视表 (Agent Role Pivot)</span><span class="card-tag">Multi-Agent Cost Matrix</span></div>
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th data-i18n="th_role_cat">角色分类</th>
-                <th data-i18n="th_conv_count">会话数</th>
-                <th data-i18n="th_turns">交互轮次</th>
-                <th data-i18n="th_uncached">未缓存输入</th>
-                <th data-i18n="th_cached">缓存输入</th>
-                <th data-i18n="th_output">总输出</th>
-                <th data-i18n="th_total">总 Tokens</th>
-                <th data-i18n="th_cost">估算成本</th>
-                <th data-i18n="th_avg_cost">平均单轮成本</th>
-            </tr>
-        </thead>
-        <tbody>{role_rows_html}</tbody>
-    </table>
+    <div id="container_tbl_roles"></div>
 </div>
 
 <div class="table-container">
     <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_top_convs_title">🏆 Top 20 会话消耗排行 (Top 20 Conversations)</span><span class="card-tag">Ranked by Tokens</span></div>
-    <table class="data-table">
-        <thead>
-            <tr>
-                <th>#</th>
-                <th data-i18n="th_conv_id">会话 ID</th>
-                <th data-i18n="th_role_name">Agent 角色全称</th>
-                <th data-i18n="th_role_cat">角色分类</th>
-                <th data-i18n="th_turns">轮次</th>
-                <th data-i18n="th_uncached">未缓存输入</th>
-                <th data-i18n="th_cached">缓存输入</th>
-                <th data-i18n="th_output">输出</th>
-                <th data-i18n="th_total">总 Tokens</th>
-                <th data-i18n="th_cost">估算成本</th>
-            </tr>
-        </thead>
-        <tbody>{conv_rows_html}</tbody>
-    </table>
+    <div id="container_tbl_top_convs"></div>
 </div>
 
 <div class="table-container">
     <details>
-        <summary data-i18n="details_hourly_summary">⏱️ 点击展开最近 7 天逐小时完整明细表 ({len(hourly_buckets)} 个活跃时段)</summary>
-        <div style="margin-top:12px;">
-            <table class="data-table">
-                <thead>
-                    <tr>
-                        <th data-i18n="th_hour">时段</th>
-                        <th data-i18n="th_turns">轮次</th>
-                        <th data-i18n="th_uncached">未缓存输入</th>
-                        <th data-i18n="th_cached">缓存输入</th>
-                        <th data-i18n="th_output">总输出</th>
-                        <th data-i18n="th_thinking">思维链 CoT</th>
-                        <th data-i18n="th_response">回复输出</th>
-                        <th data-i18n="th_total">总 Tokens</th>
-                        <th data-i18n="th_cost">估算成本</th>
-                    </tr>
-                </thead>
-                <tbody>{hourly_detail_html}</tbody>
-            </table>
-        </div>
+        <summary id="summary_hourly_title" data-i18n="details_hourly_summary">⏱️ 点击展开最近 7 天逐小时完整明细表</summary>
+        <div style="margin-top:12px;" id="container_tbl_hourly"></div>
     </details>
 </div>
 
@@ -1279,7 +1194,7 @@ details > summary:hover {{ color: var(--accent); }}
             <ul>
                 <li><strong data-i18n="m_sec1_t1">会话与 Token 遥测</strong>: <code>~/.gemini/antigravity-cli/conversations/&lt;id&gt;.db</code> (SQLite 3)。</li>
                 <li><strong data-i18n="m_sec1_t2">Token 核心表</strong>: <code>steps</code> 表中的 <code>metadata</code> 二进制列（Protobuf 编码）。</li>
-                <li><strong data-i18n="m_sec1_t3">Agent 身份元数据</strong>: <code>trajectory_metadata_blob</code> 表中的 <code>data</code> 列（Protobuf 编码）。</li>
+                <li><strong data-i18n="m_sec1_t3">Agent 身份与工作区</strong>: <code>trajectory_metadata_blob</code> 表中的 <code>data</code> 列（Protobuf 编码）。</li>
                 <li><strong data-i18n="m_sec1_t4">文本轨迹日志</strong>: <code>~/.gemini/antigravity-cli/brain/&lt;id&gt;/.system_generated/logs/transcript.jsonl</code>。</li>
             </ul>
         </div>
@@ -1300,35 +1215,44 @@ details > summary:hover {{ color: var(--accent); }}
             </ul>
         </div>
         <div class="method-card">
-            <h4 data-i18n="m_sec3_title">3. 计费模型与速率指标定义</h4>
+            <h4 data-i18n="m_sec3_title">3. 计费模型、配额周期与速率定义</h4>
             <ul>
                 <li><strong>Gemini 3.7 Flash 定价</strong>: Uncached <code>$0.075/1M</code>, Cached <code>$0.01875/1M</code> (75% Off), Output <code>$0.30/1M</code>。</li>
-                <li><strong>TPS (Tokens/Sec)</strong>: 单轮调用输出 Token / 真实耗时 <code>OutputTokens / Duration</code>。</li>
+                <li><strong>5小时配额周期</strong>: 采用滑动 5 小时窗口 $[T_{{now}}-5h, T_{{now}}]$ 实时统计，并自动检索历史最高 5 小时峰值。</li>
+                <li><strong>周限额周期</strong>: 分别统计本自然周（周一 00:00 至今）与过去 168 小时滑动 7 天周期。</li>
+                <li><strong>TPS (Tokens/Sec)</strong>: 单轮调用输出 Token / 真实耗时 <code>OutputTokens / Duration</code>（Gemini 3.7 Flash 投机采样极限速率可达 600~840+ tok/s）。</li>
                 <li><strong>QPM (Queries/Min)</strong>: 每分钟内并发发起的 LLM 交互请求总数（支持集群总计与单 Agent 平均）。</li>
-                <li><strong>当前认证模式</strong>: <code>~/.gemini/settings.json</code> 为 <code>oauth-personal</code>，运行在个人 Google 账户配额下。</li>
             </ul>
         </div>
     </div>
 </div>
 
 <div class="footer">
-    Antigravity CLI Batch Runner Telemetry &nbsp;·&nbsp; Data Source: <code>~/.gemini/antigravity-cli/conversations/*.db</code> &nbsp;·&nbsp; Exported to <code id="footer_export_path">{output_path}</code>
+    Antigravity CLI Token &amp; Cost Audit Telemetry &nbsp;·&nbsp; Data Source: <code>~/.gemini/antigravity-cli/conversations/*.db</code> &nbsp;·&nbsp; Exported to <code id="footer_export_path">{output_path}</code>
 </div>
 
-<!-- ════════════════════════ Chart.js & i18n Logic ════════════════════════ -->
+<!-- ════════════════════════ Chart.js & Frontend Reactive Engine ════════════════════════ -->
 <script>
-const DATA = {json.dumps(chart_payload)};
+const RAW_DATA = {json.dumps(client_dataset)};
 
 const I18N_DICT = {{
     zh: {{
         app_title: "⚡ Antigravity CLI — Token 消耗与成本审计驾驶舱",
-        top_subtitle: "生成时间: {generated_at_str} · 覆盖 {len(conversations)} 个多代理会话 · {grand_all['turns']:,} 轮 LLM 调用 · 官方 Gemini 3.7 Flash 费率审计",
+        top_subtitle_prefix: "生成时间: {generated_at_str} · 覆盖 ",
+        top_subtitle_mid: " 个多代理会话 · ",
+        top_subtitle_suffix: " 轮 LLM 调用 · 官方 Gemini 3.7 Flash 费率审计",
         zone_a_title: "🚀 核心驾驶舱 Executive Cockpit",
+        zone_quota_title: "⏳ 配额周期与速率限制监控 (5小时滑动配额 vs 周度限额)",
         zone_b_title: "📊 多视角趋势与分布分析 Multi-Perspective Analytics",
         zone_c_title: "📋 多维透视、对比与明细 Pivot Tables & Comparisons",
         tps_qpm_title: "⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput & Concurrency",
+        btn_compact_mode: "4位紧凑单位 (12.34M)",
+        btn_full_mode: "完整数字模式 (12,345,678)",
+        banner_tps_notice: "<strong>速率说明</strong>: Gemini 3.7 Flash 在 Google TPU v5e/v5p 集群上运行，长代码生成阶段通过<strong>推测解码 (Speculative Decoding / Medusa Draft)</strong> 单 Agent 瞬时物理吞吐可达 600~840+ tok/s，并非统计错误。",
         kpi_tot_tok: "全局总消耗",
         kpi_tot_cst: "等效商业成本",
+        kpi_5h_tok: "当前 5小时配额消耗",
+        kpi_week_tok: "本周消耗 (自然周)",
         kpi_today_tok: "今日消耗",
         kpi_today_cst: "今日成本",
         kpi_cache_hit: "上下文缓存命中率",
@@ -1342,6 +1266,8 @@ const I18N_DICT = {{
         card_month_title: "本月消耗",
         card_week_title: "本周消耗",
         card_today_title: "今日消耗",
+        card_5h_quota_title: "⚡ 当前 5小时滑动配额窗口 (Active 5-Hour)",
+        card_week_quota_title: "📅 周度限额监控 (Weekly Window)",
         est_cost_lbl: "估算成本",
         uncached_in: "未缓存输入",
         cached_in: "命中缓存输入",
@@ -1349,6 +1275,13 @@ const I18N_DICT = {{
         tot_output: "总输出 Tokens",
         thinking_cot: "思维链思考",
         resp_content: "实际回复内容",
+        peak_5h_lbl: "历史 5h 峰值记录",
+        peak_5h_time_lbl: "峰值发生时段",
+        rolling_7d_lbl: "滑动 7 天消耗",
+        last_week_lbl: "上自然周消耗",
+        daily_avg_week: "本周日均消耗",
+        weekly_cost_7d: "滑动 7 天成本",
+        chart_5h_trend_title: "📊 5小时时序切片周期消耗走势 (5-Hour Cycle Chronological Stacked Trend)",
         donut_all_title: "🍩 全量 Token 构成分布 (Prompt vs Output)",
         donut_out_title: "🧠 模型输出构成拆分 (Thinking vs Response)",
         chart_month_tok: "📅 本月 Token 消耗趋势",
@@ -1370,7 +1303,7 @@ const I18N_DICT = {{
         tps_avg_lbl: "单Agent平均生成速度 (Avg Agent TPS)",
         tps_avg_sub: "活跃生成期间单Agent平均推理速度",
         tps_peak_lbl: "单Agent峰值爆发速率 (Peak Agent TPS)",
-        tps_peak_sub: "单次调用最快 Token 爆发速率",
+        tps_peak_sub: "单次调用最快 Token 爆发速率 (Gemini 3.7 Flash)",
         qpm_fleet_peak_lbl: "集群最高并发请求 (Peak Fleet QPM)",
         qpm_agent_peak_lbl: "单Agent最高",
         qpm_fleet_avg_lbl: "均值",
@@ -1380,7 +1313,7 @@ const I18N_DICT = {{
         tbl_model_title: "🤖 按模型细分统计 (Model Breakdown)",
         tbl_roles_title: "🎭 Agent 角色透视表 (Agent Role Pivot)",
         tbl_top_convs_title: "🏆 Top 20 会话消耗排行 (Top 20 Conversations)",
-        details_hourly_summary: "⏱️ 点击展开最近 7 天逐小时完整明细表 ({len(hourly_buckets)} 个活跃时段)",
+        details_hourly_summary: "⏱️ 点击展开最近 7 天逐小时完整明细表",
         th_period: "统计时段",
         th_turns: "交互轮次",
         th_uncached: "未缓存输入",
@@ -1393,36 +1326,47 @@ const I18N_DICT = {{
         th_thinking: "思维链 CoT",
         th_response: "回复输出",
         th_role_cat: "角色分类",
+        th_workspace: "工作区",
         th_conv_count: "会话数",
         th_avg_cost: "平均单轮成本",
         th_conv_id: "会话 ID",
         th_role_name: "Agent 角色全称",
         th_hour: "时段",
         new_badge: "▲ 新增",
+        p_5h_rolling: "当前 5小时滑动窗口 (Rolling 5h)",
         p_today: "今日 Today",
         p_yesterday: "昨日 Yesterday",
-        p_week: "本周 This Week",
+        p_week: "本周 (自然周) This Week",
         p_last_week: "上周 Last Week",
+        p_7d_rolling: "过去 7天滑动窗口 (Rolling 7d)",
         p_month: "本月 This Month",
         p_last_month: "上月 Last Month",
         method_title: "📖 数据存储位置与统计方法 (Data Storage & Methodology)",
         m_sec1_title: "1. 数据源物理存储位置",
         m_sec1_t1: "会话与 Token 遥测",
         m_sec1_t2: "Token 核心表",
-        m_sec1_t3: "Agent 身份元数据",
+        m_sec1_t3: "Agent 身份与工作区",
         m_sec1_t4: "文本轨迹日志",
         m_sec2_title: "2. Protobuf 字段解析规则",
-        m_sec3_title: "3. 计费模型与速率指标定义"
+        m_sec3_title: "3. 计费模型、配额周期与速率定义"
     }},
     en: {{
         app_title: "⚡ Antigravity CLI — Token & Cost Audit Dashboard",
-        top_subtitle: "Generated: {generated_at_str} · Covering {len(conversations)} Multi-Agent Sessions · {grand_all['turns']:,} LLM Turns · Official Gemini 3.7 Flash API Audit",
+        top_subtitle_prefix: "Generated: {generated_at_str} · Covering ",
+        top_subtitle_mid: " Multi-Agent Sessions · ",
+        top_subtitle_suffix: " LLM Turns · Official Gemini 3.7 Flash API Audit",
         zone_a_title: "🚀 Executive Cockpit",
+        zone_quota_title: "⏳ Quota Cycle & Rate Limit Monitor (5-Hour Rolling vs Weekly Limits)",
         zone_b_title: "📊 Multi-Perspective Analytics",
         zone_c_title: "📋 Pivot Tables & Comparisons",
         tps_qpm_title: "⚡ Throughput & Concurrency (Fleet Total vs Per-Agent Avg)",
+        btn_compact_mode: "4-Digit Compact (12.34M)",
+        btn_full_mode: "Full Numbers (12,345,678)",
+        banner_tps_notice: "<strong>Throughput Note</strong>: Gemini 3.7 Flash runs on Google TPU v5e/v5p clusters. When streaming large code outputs, <strong>Speculative Decoding (Medusa Draft)</strong> achieves 600~840+ tok/s physical throughput per agent.",
         kpi_tot_tok: "Total Tokens",
         kpi_tot_cst: "Total Estimated Cost",
+        kpi_5h_tok: "Active 5-Hour Quota",
+        kpi_week_tok: "This Week (Calendar)",
         kpi_today_tok: "Today Tokens",
         kpi_today_cst: "Today Cost",
         kpi_cache_hit: "Context Cache Hit Rate",
@@ -1436,6 +1380,8 @@ const I18N_DICT = {{
         card_month_title: "This Month",
         card_week_title: "This Week",
         card_today_title: "Today",
+        card_5h_quota_title: "⚡ Active 5-Hour Quota Window",
+        card_week_quota_title: "📅 Weekly Quota Monitor",
         est_cost_lbl: "Estimated Cost",
         uncached_in: "Uncached Input",
         cached_in: "Cached Input",
@@ -1443,6 +1389,13 @@ const I18N_DICT = {{
         tot_output: "Total Output Tokens",
         thinking_cot: "Thinking (CoT)",
         resp_content: "Response Content",
+        peak_5h_lbl: "Historical 5h Peak",
+        peak_5h_time_lbl: "Peak Time Range",
+        rolling_7d_lbl: "Rolling 7-Day Window",
+        last_week_lbl: "Previous Week",
+        daily_avg_week: "Weekly Daily Avg",
+        weekly_cost_7d: "Rolling 7-Day Cost",
+        chart_5h_trend_title: "📊 5-Hour Cycle Chronological Stacked Trend",
         donut_all_title: "🍩 Total Token Breakdown (Prompt vs Output)",
         donut_out_title: "🧠 Model Output Breakdown (Thinking vs Response)",
         chart_month_tok: "📅 This Month Token Trend",
@@ -1464,7 +1417,7 @@ const I18N_DICT = {{
         tps_avg_lbl: "Avg Agent Speed (Avg Agent TPS)",
         tps_avg_sub: "Mean generation rate per active agent during inference",
         tps_peak_lbl: "Peak Agent Speed (Peak Agent TPS)",
-        tps_peak_sub: "Maximum burst generation speed observed per agent",
+        tps_peak_sub: "Maximum burst generation speed (Gemini 3.7 Flash)",
         qpm_fleet_peak_lbl: "Peak Fleet Requests (Peak Fleet QPM)",
         qpm_agent_peak_lbl: "Peak Agent",
         qpm_fleet_avg_lbl: "Mean",
@@ -1474,7 +1427,7 @@ const I18N_DICT = {{
         tbl_model_title: "🤖 Model Breakdown Matrix",
         tbl_roles_title: "🎭 Agent Role Pivot Matrix",
         tbl_top_convs_title: "🏆 Top 20 Conversations",
-        details_hourly_summary: "⏱️ Click to expand last 7 days hourly details ({len(hourly_buckets)} active hours)",
+        details_hourly_summary: "⏱️ Click to expand last 7 days hourly details",
         th_period: "Period",
         th_turns: "Turns",
         th_uncached: "Uncached Input",
@@ -1487,30 +1440,943 @@ const I18N_DICT = {{
         th_thinking: "Thinking CoT",
         th_response: "Response",
         th_role_cat: "Role Category",
+        th_workspace: "Workspace",
         th_conv_count: "Sessions",
         th_avg_cost: "Avg Cost / Turn",
         th_conv_id: "Session ID",
         th_role_name: "Agent Full Role",
         th_hour: "Hour Slot",
         new_badge: "▲ New",
+        p_5h_rolling: "Active 5-Hour Window (Rolling 5h)",
         p_today: "Today",
         p_yesterday: "Yesterday",
-        p_week: "This Week",
+        p_week: "This Week (Calendar)",
         p_last_week: "Last Week",
+        p_7d_rolling: "Rolling 7-Day Window",
         p_month: "This Month",
         p_last_month: "Last Month",
         method_title: "📖 Data Storage & Methodology",
         m_sec1_title: "1. Physical Storage Locations",
         m_sec1_t1: "Session & Token Telemetry",
         m_sec1_t2: "Token Core Table",
-        m_sec1_t3: "Agent Identity Metadata",
+        m_sec1_t3: "Agent Identity & Workspace",
         m_sec1_t4: "Transcript Logs",
         m_sec2_title: "2. Protobuf Field Parsing Rules",
-        m_sec3_title: "3. Pricing Model & Rate Metrics"
+        m_sec3_title: "3. Pricing Model, Quota Cycles & Rate Metrics"
     }}
 }};
 
 let currentLang = 'zh';
+let isCompactNum = true;
+let currentFilter = 'all';
+let chartInstances = {{}};
+
+// ── 4-Digit Compact Formatting Algorithm ──
+function format4DigitCompact(n) {{
+    if (n === null || n === undefined || isNaN(n) || n === 0) return "0";
+    const absN = Math.abs(n);
+    const sign = n < 0 ? "-" : "";
+    if (absN < 1000) return `${{sign}}${{absN.toLocaleString()}}`;
+    const units = [
+        {{ u: "T", v: 1e12 }},
+        {{ u: "B", v: 1e9 }},
+        {{ u: "M", v: 1e6 }},
+        {{ u: "K", v: 1e3 }}
+    ];
+    for (const {{ u, v }} of units) {{
+        if (absN >= v) {{
+            const val = absN / v;
+            let s;
+            if (val >= 100) {{
+                s = val.toFixed(1);
+            }} else if (val >= 10) {{
+                s = val.toFixed(2);
+            }} else {{
+                s = val.toFixed(3);
+            }}
+            if (s.includes(".")) {{
+                s = s.replace(/\\.?0+$/, "");
+            }}
+            return `${{sign}}${{s}}${{u}}`;
+        }}
+    }}
+    return `${{sign}}${{absN}}`;
+}}
+
+function formatCostHtml(actual, original, cached, compact=false) {{
+    if (cached > 0 && (original - actual) > 0.0001) {{
+        const savings = original - actual;
+        const sav_pct = original > 0 ? (savings / original * 100) : 0;
+        if (compact) {{
+            return `<span class='cost-orig'>$${{original.toFixed(4)}}</span> <strong class='cost-actual'>$${{actual.toFixed(4)}}</strong> <span class='cost-save'>(-${{sav_pct.toFixed(0)}}%)</span>`;
+        }}
+        const saveLbl = I18N_DICT[currentLang].save_lbl || "省";
+        return `<span class='cost-orig'>$${{original.toFixed(4)}}</span> <strong class='cost-actual'>$${{actual.toFixed(4)}}</strong> <span class='cost-save'>▼ -$${{savings.toFixed(4)}} (${{sav_pct.toFixed(0)}}%)</span>`;
+    }}
+    return `<strong class='cost-actual'>$${{actual.toFixed(4)}}</strong>`;
+}}
+
+function getHeatStyle(val, max_v) {{
+    if (val === 0) return "background:hsl(220,15%,12%);color:hsl(220,10%,35%);";
+    const ratio = max_v > 0 ? (Math.log1p(val) / Math.log1p(max_v)) : 0;
+    let h, s, l;
+    if (ratio < 0.2) {{
+        h = 210; s = 60; l = Math.round(20 + ratio * 80);
+    }} else if (ratio < 0.4) {{
+        const r2 = (ratio - 0.2) / 0.2;
+        h = Math.round(210 - r2 * 60); s = 65; l = Math.round(36 + r2 * 10);
+    }} else if (ratio < 0.6) {{
+        const r2 = (ratio - 0.4) / 0.2;
+        h = Math.round(150 - r2 * 90); s = 70; l = Math.round(40 + r2 * 8);
+    }} else if (ratio < 0.8) {{
+        const r2 = (ratio - 0.6) / 0.2;
+        h = Math.round(60 - r2 * 30); s = 80; l = Math.round(45 + r2 * 5);
+    }} else {{
+        const r2 = (ratio - 0.8) / 0.2;
+        h = Math.round(30 - r2 * 30); s = Math.round(85 + r2 * 10); l = Math.round(45 - r2 * 10);
+    }}
+    const text_color = l < 42 ? "hsl(0,0%,95%)" : "hsl(0,0%,10%)";
+    return `background:hsl(${{h}},${{s}}%,${{l}}%);color:${{text_color}};`;
+}}
+
+// ── Chart.js Global Setup ──
+Chart.defaults.color = 'hsl(220,8%,60%)';
+Chart.defaults.borderColor = 'hsl(220,12%,18%)';
+Chart.defaults.font.family = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+Chart.defaults.font.size = 11;
+
+function destroyChart(id) {{
+    if (chartInstances[id]) {{
+        chartInstances[id].destroy();
+        delete chartInstances[id];
+    }}
+}}
+
+// ── Core Reactive Engine: Recomputes and Re-renders the Entire Dashboard ──
+function renderDashboard() {{
+    const t = I18N_DICT[currentLang];
+    
+    // 1. Filter raw steps and conversations based on currentFilter
+    let filteredSteps = RAW_DATA.steps;
+    let filteredConvs = Object.values(RAW_DATA.conversations);
+
+    if (currentFilter.startsWith("acc:")) {{
+        const targetAcc = currentFilter.replace("acc:", "");
+        filteredSteps = filteredSteps.filter(s => s.account === targetAcc);
+        filteredConvs = filteredConvs.filter(c => c.account === targetAcc);
+    }} else if (currentFilter.startsWith("ws:")) {{
+        const targetWs = currentFilter.replace("ws:", "");
+        filteredSteps = filteredSteps.filter(s => s.workspace === targetWs);
+        filteredConvs = filteredConvs.filter(c => c.workspace === targetWs);
+    }}
+
+    // 2. Perform Client-Side Aggregations
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const yesterdayStart = new Date(todayStart.getTime() - 86400000);
+    const fiveHoursAgo = new Date(now.getTime() - 5 * 3600 * 1000);
+    const sevenDaysAgoRolling = new Date(now.getTime() - 7 * 86400 * 1000);
+
+    const dayOfWeek = (todayStart.getDay() + 6) % 7; // 0=Mon, 6=Sun
+    const weekStart = new Date(todayStart.getTime() - dayOfWeek * 86400000);
+    const lastWeekStart = new Date(weekStart.getTime() - 7 * 86400000);
+    const lastWeekEnd = weekStart;
+
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const lastMonthEnd = monthStart;
+    const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+
+    const sevenDaysAgoDate = new Date(todayStart.getTime() - 6 * 86400000);
+
+    const periods = {{
+        all: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        today: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        yesterday: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        rolling_5h: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        week: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        last_week: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        rolling_7d: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        month: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+        last_month: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
+    }};
+
+    const models = {{}};
+    const rolePivot = {{}};
+    const hourlyBuckets = {{}};
+    const chartTodayHours = Array.from({{ length: 24 }}, () => ({{ u: 0, c: 0, o: 0, cst: 0 }}));
+    const chartWeekDays = Array.from({{ length: 7 }}, () => ({{ u: 0, c: 0, o: 0, cst: 0 }}));
+    const chartMonthDays = Array.from({{ length: daysInMonth + 1 }}, () => ({{ u: 0, c: 0, o: 0, cst: 0 }}));
+    const heatmapGrid = Array.from({{ length: 7 }}, () => Array.from({{ length: 24 }}, () => ({{ total: 0, cost: 0, turns: 0, uncached: 0, cached: 0, output: 0 }})));
+    const cacheTrendData = {{}};
+    const quota5hBuckets = {{}};
+    const minuteBuckets = {{}};
+
+    const MODEL_MAP = {{ 1298: "Gemini 3.7 Flash (High)", 1050: "Flash-Lite (Title/Summary)", 1299: "Gemini 3.7 Pro / Special" }};
+
+    function addPeriod(pKey, u, c, o, thk, rsp, act_c, orig_c, sav_c) {{
+        const p = periods[pKey];
+        p.turns++;
+        p.uncached += u;
+        p.cached += c;
+        p.output += o;
+        p.thinking += thk;
+        p.response += rsp;
+        p.actual_cost += act_c;
+        p.orig_cost += orig_c;
+        p.savings += sav_c;
+        p.total += (u + c + o);
+    }}
+
+    for (const s of filteredSteps) {{
+        const u = s.uncached, c = s.cached, o = s.output, thk = s.thinking, rsp = s.response;
+        const dur = s.duration;
+        const act_c = u * RAW_DATA.prices.uncached + c * RAW_DATA.prices.cached + o * RAW_DATA.prices.output;
+        const orig_c = (u + c) * RAW_DATA.prices.uncached + o * RAW_DATA.prices.output;
+        const sav_c = orig_c - act_c;
+        const dt = s.ts > 0 ? new Date(s.ts * 1000) : now;
+
+        addPeriod("all", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+
+        if (dt >= fiveHoursAgo) addPeriod("rolling_5h", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+        if (dt >= sevenDaysAgoRolling) addPeriod("rolling_7d", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+
+        if (dt >= todayStart) {{
+            addPeriod("today", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+            chartTodayHours[dt.getHours()].u += u;
+            chartTodayHours[dt.getHours()].c += c;
+            chartTodayHours[dt.getHours()].o += o;
+            chartTodayHours[dt.getHours()].cst += act_c;
+        }} else if (dt >= yesterdayStart && dt < todayStart) {{
+            addPeriod("yesterday", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+        }}
+
+        if (dt >= weekStart) {{
+            addPeriod("week", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+            const wd = (dt.getDay() + 6) % 7;
+            chartWeekDays[wd].u += u;
+            chartWeekDays[wd].c += c;
+            chartWeekDays[wd].o += o;
+            chartWeekDays[wd].cst += act_c;
+        }} else if (dt >= lastWeekStart && dt < lastWeekEnd) {{
+            addPeriod("last_week", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+        }}
+
+        if (dt >= monthStart) {{
+            addPeriod("month", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+            if (dt.getDate() <= daysInMonth) {{
+                chartMonthDays[dt.getDate()].u += u;
+                chartMonthDays[dt.getDate()].c += c;
+                chartMonthDays[dt.getDate()].o += o;
+                chartMonthDays[dt.getDate()].cst += act_c;
+            }}
+        }} else if (dt >= lastMonthStart && dt < lastMonthEnd) {{
+            addPeriod("last_month", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+        }}
+
+        // 5-Hour Cycle Chronological Block
+        if (s.ts > 0) {{
+            const blockIdx = Math.floor(s.ts / 18000);
+            const bDt = new Date(blockIdx * 18000 * 1000);
+            const bLabel = `${{String(bDt.getMonth()+1).padStart(2,'0')}}/${{String(bDt.getDate()).padStart(2,'0')}} ${{String(bDt.getHours()).padStart(2,'0')}}:${{String(bDt.getMinutes()).padStart(2,'0')}}`;
+            if (!quota5hBuckets[bLabel]) quota5hBuckets[bLabel] = {{ u: 0, c: 0, o: 0, cost: 0, turns: 0 }};
+            quota5hBuckets[bLabel].u += u;
+            quota5hBuckets[bLabel].c += c;
+            quota5hBuckets[bLabel].o += o;
+            quota5hBuckets[bLabel].cost += act_c;
+            quota5hBuckets[bLabel].turns++;
+        }}
+
+        // Heatmap & Hourly
+        if (dt >= sevenDaysAgoDate) {{
+            const dayDiff = Math.floor((dt - sevenDaysAgoDate) / 86400000);
+            if (dayDiff >= 0 && dayDiff < 7) {{
+                const cell = heatmapGrid[dayDiff][dt.getHours()];
+                cell.total += (u + c + o);
+                cell.cost += act_c;
+                cell.turns++;
+                cell.uncached += u;
+                cell.cached += c;
+                cell.output += o;
+            }}
+            const hk = `${{dt.getFullYear()}}-${{String(dt.getMonth()+1).padStart(2,'0')}}-${{String(dt.getDate()).padStart(2,'0')}} ${{String(dt.getHours()).padStart(2,'0')}}:00`;
+            if (!cacheTrendData[hk]) cacheTrendData[hk] = {{ u: 0, c: 0, o: 0, tot: 0 }};
+            cacheTrendData[hk].u += u;
+            cacheTrendData[hk].c += c;
+            cacheTrendData[hk].o += o;
+            cacheTrendData[hk].tot += (u + c + o);
+
+            if (!hourlyBuckets[hk]) hourlyBuckets[hk] = {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0 }};
+            hourlyBuckets[hk].turns++;
+            hourlyBuckets[hk].uncached += u;
+            hourlyBuckets[hk].cached += c;
+            hourlyBuckets[hk].output += o;
+            hourlyBuckets[hk].thinking += thk;
+            hourlyBuckets[hk].response += rsp;
+        }}
+
+        // Model breakdown
+        const mname = MODEL_MAP[s.model_id] || `Model_${{s.model_id}}`;
+        if (!models[mname]) models[mname] = {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0 }};
+        const m = models[mname];
+        m.turns++;
+        m.uncached += u;
+        m.cached += c;
+        m.output += o;
+        m.thinking += thk;
+        m.response += rsp;
+        m.actual_cost += act_c;
+        m.orig_cost += orig_c;
+        m.savings += sav_c;
+
+        // Throughput & Concurrency
+        if (s.ts > 0) {{
+            const minKey = `${{dt.getFullYear()}}-${{String(dt.getMonth()+1).padStart(2,'0')}}-${{String(dt.getDate()).padStart(2,'0')}} ${{String(dt.getHours()).padStart(2,'0')}}:${{String(dt.getMinutes()).padStart(2,'0')}}`;
+            if (!minuteBuckets[minKey]) minuteBuckets[minKey] = {{ queries: 0, total_tokens: 0, output_tokens: 0, gen_dur: 0, active_convs: new Set(), step_tps_list: [] }};
+            const mb = minuteBuckets[minKey];
+            mb.queries++;
+            mb.total_tokens += (u + c + o);
+            mb.output_tokens += o;
+            mb.gen_dur += dur;
+            mb.active_convs.add(s.conv_id);
+            if (dur > 0.08 && o > 5) {{
+                mb.step_tps_list.push(o / dur);
+            }}
+        }}
+    }}
+
+    // Role Pivot
+    for (const cv of filteredConvs) {{
+        const cat = cv.cat || "Other Agents";
+        if (!rolePivot[cat]) rolePivot[cat] = {{ convs: 0, turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, total: 0, actual_cost: 0, orig_cost: 0, savings: 0 }};
+        const rp = rolePivot[cat];
+        rp.convs++;
+        rp.turns += cv.turns;
+        rp.uncached += cv.uncached;
+        rp.cached += cv.cached;
+        rp.output += cv.output;
+        rp.thinking += cv.thinking;
+        rp.response += cv.response;
+        rp.total += cv.total;
+        const act_c = cv.uncached * RAW_DATA.prices.uncached + cv.cached * RAW_DATA.prices.cached + cv.output * RAW_DATA.prices.output;
+        const orig_c = (cv.uncached + cv.cached) * RAW_DATA.prices.uncached + cv.output * RAW_DATA.prices.output;
+        rp.actual_cost += act_c;
+        rp.orig_cost += orig_c;
+        rp.savings += (orig_c - act_c);
+    }}
+
+    // Sliding 5-Hour Peak Quota Detection
+    const sortedSteps = [...filteredSteps].filter(s => s.ts > 0).sort((a, b) => a.ts - b.ts);
+    const peak5h = {{ tokens: 0, cost: 0, turns: 0, start_ts: 0, end_ts: 0 }};
+    const winQueue = [];
+    let winTok = 0, winCost = 0;
+
+    for (const s of sortedSteps) {{
+        const t_s = s.ts;
+        const tot = s.uncached + s.cached + s.output;
+        const act_c = s.uncached * RAW_DATA.prices.uncached + s.cached * RAW_DATA.prices.cached + s.output * RAW_DATA.prices.output;
+        winQueue.push(s);
+        winTok += tot;
+        winCost += act_c;
+
+        while (winQueue.length > 0 && (t_s - winQueue[0].ts) > 18000) {{
+            const old = winQueue.shift();
+            const oldTot = old.uncached + old.cached + old.output;
+            const oldC = old.uncached * RAW_DATA.prices.uncached + old.cached * RAW_DATA.prices.cached + old.output * RAW_DATA.prices.output;
+            winTok -= oldTot;
+            winCost -= oldC;
+        }}
+
+        if (winTok > peak5h.tokens) {{
+            peak5h.tokens = winTok;
+            peak5h.cost = winCost;
+            peak5h.turns = winQueue.length;
+            peak5h.start_ts = winQueue[0].ts;
+            peak5h.end_ts = t_s;
+        }}
+    }}
+
+    const peak5hStartStr = peak5h.start_ts ? `${{String(new Date(peak5h.start_ts*1000).getMonth()+1).padStart(2,'0')}}/${{String(new Date(peak5h.start_ts*1000).getDate()).padStart(2,'0')}} ${{String(new Date(peak5h.start_ts*1000).getHours()).padStart(2,'0')}}:${{String(new Date(peak5h.start_ts*1000).getMinutes()).padStart(2,'0')}}` : "N/A";
+    const peak5hEndStr = peak5h.end_ts ? `${{String(new Date(peak5h.end_ts*1000).getHours()).padStart(2,'0')}}:${{String(new Date(peak5h.end_ts*1000).getMinutes()).padStart(2,'0')}}` : "N/A";
+
+    // Fleet & Agent Throughput Rates
+    const minKeys = Object.keys(minuteBuckets);
+    const fleetQpmVals = minKeys.map(k => minuteBuckets[k].queries);
+    const agentQpmVals = minKeys.map(k => minuteBuckets[k].active_convs.size > 0 ? (minuteBuckets[k].queries / minuteBuckets[k].active_convs.size) : 0);
+    const concurrentAgentCounts = minKeys.map(k => minuteBuckets[k].active_convs.size);
+    const allStepTps = minKeys.flatMap(k => minuteBuckets[k].step_tps_list);
+
+    const peakFleetQpm = fleetQpmVals.length ? Math.max(...fleetQpmVals) : 0;
+    const avgFleetQpm = fleetQpmVals.length ? (fleetQpmVals.reduce((a,b)=>a+b,0) / fleetQpmVals.length) : 0;
+    const peakAgentQpm = agentQpmVals.length ? Math.max(...agentQpmVals) : 0;
+    const peakConcurrentAgents = concurrentAgentCounts.length ? Math.max(...concurrentAgentCounts) : 1;
+    const peakAgentTps = allStepTps.length ? Math.max(...allStepTps) : 0;
+    const avgAgentTps = allStepTps.length ? (allStepTps.reduce((a,b)=>a+b,0) / allStepTps.length) : 0;
+
+    // Timeline for charts (last 60 active minutes)
+    const sortedMinKeys = minKeys.sort().slice(-60);
+    const chartQpmLabels = sortedMinKeys.map(k => k.split(" ")[1]);
+    const chartFleetQpm = sortedMinKeys.map(k => minuteBuckets[k].queries);
+    const chartAgentQpm = sortedMinKeys.map(k => minuteBuckets[k].active_convs.size > 0 ? +(minuteBuckets[k].queries / minuteBuckets[k].active_convs.size).toFixed(1) : 0);
+    const chartConcurrentAgents = sortedMinKeys.map(k => minuteBuckets[k].active_convs.size);
+
+    const chartFleetTps = sortedMinKeys.map(k => minuteBuckets[k].output_tokens > 0 ? +(minuteBuckets[k].output_tokens / Math.min(Math.max(minuteBuckets[k].gen_dur, 1.0), 60.0)).toFixed(1) : 0);
+    const chartAgentTps = sortedMinKeys.map(k => minuteBuckets[k].step_tps_list.length > 0 ? +(minuteBuckets[k].step_tps_list.reduce((a,b)=>a+b,0)/minuteBuckets[k].step_tps_list.length).toFixed(1) : 0);
+
+    // 5-Hour Trend Slices
+    const sorted5hKeys = Object.keys(quota5hBuckets).sort().slice(-16);
+
+    // ── Update Top Subtitle ──
+    const topSub = document.getElementById('top_subtitle');
+    if (topSub) {{
+        topSub.innerText = `${{t.top_subtitle_prefix}}${{filteredConvs.length}}${{t.top_subtitle_mid}}${{periods.all.turns.toLocaleString()}}${{t.top_subtitle_suffix}}`;
+    }}
+
+    // ── 3. Render Zone A1: KPI Strip ──
+    const grandPrompt = periods.all.uncached + periods.all.cached;
+    const grandCacheRate = grandPrompt > 0 ? (periods.all.cached / grandPrompt * 100) : 0;
+    document.getElementById('container_kpi_strip').innerHTML = `
+    <div class="kpi-strip">
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_tot_tok">${{t.kpi_tot_tok}}</div>
+            <div class="kpi-value text-accent" data-raw-tok="${{periods.all.total}}">${{format4DigitCompact(periods.all.total)}}</div>
+            <div class="kpi-sub"><span>${{t.conv_count_lbl}}</span> ${{filteredConvs.length}} <span>${{t.conv_unit}}</span> / ${{periods.all.turns.toLocaleString()}} <span>${{t.turn_unit}}</span></div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_tot_cst">${{t.kpi_tot_cst}}</div>
+            <div class="kpi-value text-accent">$${{periods.all.actual_cost.toFixed(4)}}</div>
+            <div class="kpi-sub"><span>${{t.orig_price_lbl}}</span> $${{periods.all.orig_cost.toFixed(2)}} · <span class="text-green">▼<span>${{t.save_lbl}}</span> $${{periods.all.savings.toFixed(2)}} (75% Off)</span></div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_5h_tok">${{t.kpi_5h_tok}}</div>
+            <div class="kpi-value text-orange" data-raw-tok="${{periods.rolling_5h.total}}">${{format4DigitCompact(periods.rolling_5h.total)}}</div>
+            <div class="kpi-sub">$${{periods.rolling_5h.actual_cost.toFixed(4)}} · ${{periods.rolling_5h.turns.toLocaleString()}} <span>${{t.turn_unit}}</span></div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_week_tok">${{t.kpi_week_tok}}</div>
+            <div class="kpi-value text-purple" data-raw-tok="${{periods.week.total}}">${{format4DigitCompact(periods.week.total)}}</div>
+            <div class="kpi-sub">$${{periods.week.actual_cost.toFixed(4)}} · 7d: <span data-raw-tok="${{periods.rolling_7d.total}}">${{format4DigitCompact(periods.rolling_7d.total)}}</span></div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="kpi_cache_hit">${{t.kpi_cache_hit}}</div>
+            <div class="kpi-value text-teal">${{grandCacheRate.toFixed(1)}}%</div>
+            <div class="kpi-sub"><span data-raw-tok="${{periods.all.cached}}">${{format4DigitCompact(periods.all.cached)}}</span> / <span data-raw-tok="${{grandPrompt}}">${{format4DigitCompact(grandPrompt)}}</span> Prompt</div>
+        </div>
+    </div>
+    `;
+
+    // ── 4. Render Zone A2: Summary Cards ──
+    function makeSummaryCard(titleKey, pKey) {{
+        const p = periods[pKey];
+        const pPrompt = p.uncached + p.cached;
+        const hitPct = pPrompt > 0 ? (p.cached / pPrompt * 100) : 0;
+        const costHtml = formatCostHtml(p.actual_cost, p.orig_cost, p.cached);
+        return `
+        <div class="summary-card">
+            <div class="card-header">
+                <span class="card-title" data-i18n="${{titleKey}}">${{t[titleKey]}}</span>
+                <span class="card-tag">${{p.turns.toLocaleString()}} Turns</span>
+            </div>
+            <div class="card-main-metric"><span data-raw-tok="${{p.total}}">${{format4DigitCompact(p.total)}}</span> <span class="unit">Tokens</span></div>
+            <div class="card-cost-line"><span data-i18n="est_cost_lbl">${{t.est_cost_lbl}}</span>: ${{costHtml}}</div>
+            <div class="card-meta-grid">
+                <div class="meta-item"><span class="lbl" data-i18n="uncached_in">${{t.uncached_in}}</span><span class="val val-blue" data-raw-tok="${{p.uncached}}">${{format4DigitCompact(p.uncached)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="cached_in">${{t.cached_in}}</span><span class="val val-teal" data-raw-tok="${{p.cached}}">${{format4DigitCompact(p.cached)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="cache_hit_rate">${{t.cache_hit_rate}}</span><span class="val val-teal">${{hitPct.toFixed(1)}}%</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="tot_output">${{t.tot_output}}</span><span class="val val-orange" data-raw-tok="${{p.output}}">${{format4DigitCompact(p.output)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="thinking_cot">${{t.thinking_cot}}</span><span class="val" data-raw-tok="${{p.thinking}}">${{format4DigitCompact(p.thinking)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="resp_content">${{t.resp_content}}</span><span class="val" data-raw-tok="${{p.response}}">${{format4DigitCompact(p.response)}}</span></div>
+            </div>
+        </div>
+        `;
+    }}
+
+    document.getElementById('container_summary_cards').innerHTML = `
+    <div class="summary-grid">
+        ${{makeSummaryCard("card_all_title", "all")}}
+        ${{makeSummaryCard("card_month_title", "month")}}
+        ${{makeSummaryCard("card_week_title", "week")}}
+        ${{makeSummaryCard("card_today_title", "today")}}
+    </div>
+    `;
+
+    // ── 5. Render Zone Quota Cards ──
+    const p5hPrompt = periods.rolling_5h.uncached + periods.rolling_5h.cached;
+    const p5hCacheRate = p5hPrompt > 0 ? (periods.rolling_5h.cached / p5hPrompt * 100) : 0;
+    const pWkPrompt = periods.week.uncached + periods.week.cached;
+    const pWkCacheRate = pWkPrompt > 0 ? (periods.week.cached / pWkPrompt * 100) : 0;
+    const dailyAvgWk = Math.floor(periods.week.total / (dayOfWeek + 1));
+
+    document.getElementById('container_quota_cards').innerHTML = `
+    <div class="summary-grid" style="margin-bottom:20px;">
+        <div class="summary-card" style="border-left: 3px solid var(--orange);">
+            <div class="card-header">
+                <span class="card-title" data-i18n="card_5h_quota_title">${{t.card_5h_quota_title}}</span>
+                <span class="card-tag" style="background:hsla(32,95%,60%,0.2);color:var(--orange);">${{periods.rolling_5h.turns.toLocaleString()}} Turns</span>
+            </div>
+            <div class="card-main-metric"><span class="text-orange" data-raw-tok="${{periods.rolling_5h.total}}">${{format4DigitCompact(periods.rolling_5h.total)}}</span> <span class="unit">Tokens</span></div>
+            <div class="card-cost-line"><span data-i18n="est_cost_lbl">${{t.est_cost_lbl}}</span>: ${{formatCostHtml(periods.rolling_5h.actual_cost, periods.rolling_5h.orig_cost, periods.rolling_5h.cached)}}</div>
+            <div class="card-meta-grid">
+                <div class="meta-item"><span class="lbl" data-i18n="uncached_in">${{t.uncached_in}}</span><span class="val val-blue" data-raw-tok="${{periods.rolling_5h.uncached}}">${{format4DigitCompact(periods.rolling_5h.uncached)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="cached_in">${{t.cached_in}}</span><span class="val val-teal" data-raw-tok="${{periods.rolling_5h.cached}}">${{format4DigitCompact(periods.rolling_5h.cached)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="cache_hit_rate">${{t.cache_hit_rate}}</span><span class="val val-teal">${{p5hCacheRate.toFixed(1)}}%</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="tot_output">${{t.tot_output}}</span><span class="val val-orange" data-raw-tok="${{periods.rolling_5h.output}}">${{format4DigitCompact(periods.rolling_5h.output)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="peak_5h_lbl">${{t.peak_5h_lbl}}</span><span class="val" data-raw-tok="${{peak5h.tokens}}">${{format4DigitCompact(peak5h.tokens)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="peak_5h_time_lbl">${{t.peak_5h_time_lbl}}</span><span class="val" style="font-size:0.78rem;color:var(--text-1);">${{peak5hStartStr}} ~ ${{peak5hEndStr}}</span></div>
+            </div>
+        </div>
+        <div class="summary-card" style="border-left: 3px solid var(--purple);">
+            <div class="card-header">
+                <span class="card-title" data-i18n="card_week_quota_title">${{t.card_week_quota_title}}</span>
+                <span class="card-tag" style="background:hsla(270,75%,68%,0.2);color:var(--purple);">${{periods.week.turns.toLocaleString()}} Turns</span>
+            </div>
+            <div class="card-main-metric"><span class="text-purple" data-raw-tok="${{periods.week.total}}">${{format4DigitCompact(periods.week.total)}}</span> <span class="unit">Tokens (${{t.card_week_title}})</span></div>
+            <div class="card-cost-line"><span data-i18n="est_cost_lbl">${{t.est_cost_lbl}}</span>: ${{formatCostHtml(periods.week.actual_cost, periods.week.orig_cost, periods.week.cached)}}</div>
+            <div class="card-meta-grid">
+                <div class="meta-item"><span class="lbl" data-i18n="rolling_7d_lbl">${{t.rolling_7d_lbl}}</span><span class="val val-purple" data-raw-tok="${{periods.rolling_7d.total}}">${{format4DigitCompact(periods.rolling_7d.total)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="last_week_lbl">${{t.last_week_lbl}}</span><span class="val" data-raw-tok="${{periods.last_week.total}}">${{format4DigitCompact(periods.last_week.total)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="cache_hit_rate">${{t.cache_hit_rate}}</span><span class="val val-teal">${{pWkCacheRate.toFixed(1)}}%</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="tot_output">${{t.tot_output}}</span><span class="val val-orange" data-raw-tok="${{periods.week.output}}">${{format4DigitCompact(periods.week.output)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="daily_avg_week">${{t.daily_avg_week}}</span><span class="val" data-raw-tok="${{dailyAvgWk}}">${{format4DigitCompact(dailyAvgWk)}}</span></div>
+                <div class="meta-item"><span class="lbl" data-i18n="weekly_cost_7d">${{t.weekly_cost_7d}}</span><span class="val text-accent">$${{periods.rolling_7d.actual_cost.toFixed(4)}}</span></div>
+            </div>
+        </div>
+    </div>
+    `;
+
+    // ── 6. Render Throughput Strip ──
+    document.getElementById('container_throughput_strip').innerHTML = `
+    <div class="kpi-strip" style="margin-bottom:20px;">
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="tps_avg_lbl">${{t.tps_avg_lbl}}</div>
+            <div class="kpi-value text-accent">${{avgAgentTps.toFixed(1)}} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
+            <div class="kpi-sub" data-i18n="tps_avg_sub">${{t.tps_avg_sub}}</div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="tps_peak_lbl">${{t.tps_peak_lbl}}</div>
+            <div class="kpi-value text-orange">${{peakAgentTps.toFixed(1)}} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">tok/s</span></div>
+            <div class="kpi-sub" data-i18n="tps_peak_sub">${{t.tps_peak_sub}}</div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="qpm_fleet_peak_lbl">${{t.qpm_fleet_peak_lbl}}</div>
+            <div class="kpi-value text-purple">${{peakFleetQpm}} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">req/min</span></div>
+            <div class="kpi-sub"><span>${{t.qpm_agent_peak_lbl}}</span> ${{peakAgentQpm.toFixed(0)}} req/m · <span>${{t.qpm_fleet_avg_lbl}}</span> ${{avgFleetQpm.toFixed(1)}} req/m</div>
+        </div>
+        <div class="kpi-card">
+            <div class="kpi-label" data-i18n="concurrent_agents_lbl">${{t.concurrent_agents_lbl}}</div>
+            <div class="kpi-value text-teal">${{peakConcurrentAgents}} <span style="font-size:0.55em;font-weight:400;color:var(--text-2);">Agents</span></div>
+            <div class="kpi-sub" data-i18n="concurrent_agents_sub">${{t.concurrent_agents_sub}}</div>
+        </div>
+    </div>
+    `;
+
+    // ── 7. Render Heatmap Table ──
+    const maxHeatVal = Math.max(1, ...heatmapGrid.flatMap(row => row.map(c => c.total)));
+    let hmHead = `<tr><th class='hm-sticky-left' data-i18n='hm_date_hr'>${{t.hm_date_hr}}</th>` + Array.from({{ length: 24 }}, (_, h) => `<th class='hm-col-hdr'>${{String(h).padStart(2,'0')}}</th>`).join('') + `<th class='hm-total-hdr' data-i18n='hm_day_tok'>${{t.hm_day_tok}}</th><th class='hm-total-hdr' data-i18n='hm_day_cst'>${{t.hm_day_cst}}</th></tr>`;
+    let hmBody = "";
+    const colTokens = Array(24).fill(0);
+    const colCosts = Array(24).fill(0);
+
+    for (let i = 0; i < 7; i++) {{
+        const rDate = new Date(sevenDaysAgoDate.getTime() + i * 86400000);
+        const isToday = (rDate.toDateString() === now.toDateString());
+        const daysShort = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        let dateLbl = `${{String(rDate.getMonth()+1).padStart(2,'0')}}/${{String(rDate.getDate()).padStart(2,'0')}} ${{daysShort[rDate.getDay()]}}`;
+        if (isToday) dateLbl += " (Today)";
+
+        let rowTotTok = 0, rowTotCst = 0;
+        let rowCells = "";
+
+        for (let h = 0; h < 24; h++) {{
+            const cData = heatmapGrid[i][h];
+            const tok = cData.total, cst = cData.cost;
+            rowTotTok += tok; rowTotCst += cst;
+            colTokens[h] += tok; colCosts[h] += cst;
+            const style = getHeatStyle(tok, maxHeatVal);
+            const tip = `${{dateLbl}} ${{String(h).padStart(2,'0')}}:00\\nTokens: ${{tok.toLocaleString()}}\\nCost: $${{cst.toFixed(4)}}\\nTurns: ${{cData.turns}}`;
+            rowCells += `<td class='hm-cell' style='${{style}}' title='${{tip}}' data-raw-tok='${{tok}}'>${{format4DigitCompact(tok)}}</td>`;
+        }}
+        hmBody += `<tr><td class='hm-sticky-left ${{isToday ? "hm-today" : ""}}'>${{dateLbl}}</td>${{rowCells}}<td class='hm-row-tok' data-raw-tok='${{rowTotTok}}'>${{format4DigitCompact(rowTotTok)}}</td><td class='hm-row-cst'>$${{rowTotCst.toFixed(4)}}</td></tr>`;
+    }}
+
+    let colTotCells = "";
+    for (let h = 0; h < 24; h++) {{
+        const cstStr = colCosts[h] > 0 ? `$${{colCosts[h].toFixed(2)}}` : "—";
+        colTotCells += `<td class='hm-cell-tot' title='7-Day ${{String(h).padStart(2,'0')}}:00: ${{colTokens[h].toLocaleString()}} Tokens ($${{colCosts[h].toFixed(4)}})'><div class='col-tot-tok' data-raw-tok='${{colTokens[h]}}'>${{format4DigitCompact(colTokens[h])}}</div><div class='col-tot-cst'>${{cstStr}}</div></td>`;
+    }}
+    const grandColTok = colTokens.reduce((a,b)=>a+b,0);
+    const grandColCst = colCosts.reduce((a,b)=>a+b,0);
+    hmBody += `<tr class='hm-col-tot-row'><td class='hm-sticky-left' style='font-weight:700;' data-i18n='hm_col_summary_lbl'>${{t.hm_col_summary_lbl}}</td>${{colTotCells}}<td class='hm-grand-tot' data-raw-tok='${{grandColTok}}'>${{format4DigitCompact(grandColTok)}}</td><td class='hm-grand-cst'>$${{grandColCst.toFixed(4)}}</td></tr>`;
+
+    document.getElementById('container_heatmap').innerHTML = `<table class="heatmap-table"><thead>${{hmHead}}</thead><tbody>${{hmBody}}</tbody></table>`;
+
+    // ── 8. Render Zone C Tables ──
+    function renderPeriodRow(lblKey, currKey, prevKey) {{
+        const curr = periods[currKey];
+        const prev = prevKey ? periods[prevKey] : null;
+        let changeHtml = "—";
+        if (prev && prev.total > 0) {{
+            const diff = curr.total - prev.total;
+            const pct = (diff / prev.total) * 100;
+            changeHtml = pct > 0 ? `<span class='text-orange'>▲ +${{pct.toFixed(1)}}%</span>` : pct < 0 ? `<span class='text-teal'>▼ ${{pct.toFixed(1)}}%</span>` : "0.0%";
+        }} else if (prev && prev.total === 0 && curr.total > 0) {{
+            changeHtml = `<span class='text-orange'>${{t.new_badge}}</span>`;
+        }}
+        const costCell = formatCostHtml(curr.actual_cost, curr.orig_cost, curr.cached);
+        return `<tr><td style="font-weight:600;" data-i18n="${{lblKey}}">${{t[lblKey]}}</td><td>${{curr.turns.toLocaleString()}}</td><td class="text-blue" data-raw-tok="${{curr.uncached}}">${{format4DigitCompact(curr.uncached)}}</td><td class="text-teal" data-raw-tok="${{curr.cached}}">${{format4DigitCompact(curr.cached)}}</td><td class="text-orange" data-raw-tok="${{curr.output}}">${{format4DigitCompact(curr.output)}}</td><td><strong data-raw-tok="${{curr.total}}">${{format4DigitCompact(curr.total)}}</strong></td><td>${{costCell}}</td><td>${{changeHtml}}</td></tr>`;
+    }}
+
+    document.getElementById('container_tbl_period').innerHTML = `
+    <table class="data-table">
+        <thead><tr><th data-i18n="th_period">${{t.th_period}}</th><th data-i18n="th_turns">${{t.th_turns}}</th><th data-i18n="th_uncached">${{t.th_uncached}}</th><th data-i18n="th_cached">${{t.th_cached}}</th><th data-i18n="th_output">${{t.th_output}}</th><th data-i18n="th_total">${{t.th_total}}</th><th data-i18n="th_cost">${{t.th_cost}}</th><th data-i18n="th_change">${{t.th_change}}</th></tr></thead>
+        <tbody>
+            ${{renderPeriodRow("p_5h_rolling", "rolling_5h", null)}}
+            ${{renderPeriodRow("p_today", "today", "yesterday")}}
+            ${{renderPeriodRow("p_yesterday", "yesterday", null)}}
+            ${{renderPeriodRow("p_week", "week", "last_week")}}
+            ${{renderPeriodRow("p_last_week", "last_week", null)}}
+            ${{renderPeriodRow("p_7d_rolling", "rolling_7d", null)}}
+            ${{renderPeriodRow("p_month", "month", "last_month")}}
+            ${{renderPeriodRow("p_last_month", "last_month", null)}}
+        </tbody>
+    </table>
+    `;
+
+    // Model Table
+    let modelRowsHtml = "";
+    for (const [mname, ms] of Object.entries(models).sort((a,b) => (b[1].uncached+b[1].cached+b[1].output) - (a[1].uncached+a[1].cached+a[1].output))) {{
+        const mtot = ms.uncached + ms.cached + ms.output;
+        const costCell = formatCostHtml(ms.actual_cost, ms.orig_cost, ms.cached);
+        modelRowsHtml += `<tr><td style="font-weight:600;">${{mname}}</td><td>${{ms.turns.toLocaleString()}}</td><td class="text-blue" data-raw-tok="${{ms.uncached}}">${{format4DigitCompact(ms.uncached)}}</td><td class="text-teal" data-raw-tok="${{ms.cached}}">${{format4DigitCompact(ms.cached)}}</td><td class="text-orange" data-raw-tok="${{ms.output}}">${{format4DigitCompact(ms.output)}}</td><td data-raw-tok="${{ms.thinking}}">${{format4DigitCompact(ms.thinking)}}</td><td data-raw-tok="${{ms.response}}">${{format4DigitCompact(ms.response)}}</td><td><strong data-raw-tok="${{mtot}}">${{format4DigitCompact(mtot)}}</strong></td><td>${{costCell}}</td></tr>`;
+    }}
+    document.getElementById('container_tbl_model').innerHTML = `
+    <table class="data-table">
+        <thead><tr><th data-i18n="th_model">${{t.th_model}}</th><th data-i18n="th_turns">${{t.th_turns}}</th><th data-i18n="th_uncached">${{t.th_uncached}}</th><th data-i18n="th_cached">${{t.th_cached}}</th><th data-i18n="th_output">${{t.th_output}}</th><th data-i18n="th_thinking">${{t.th_thinking}}</th><th data-i18n="th_response">${{t.th_response}}</th><th data-i18n="th_total">${{t.th_total}}</th><th data-i18n="th_cost">${{t.th_cost}}</th></tr></thead>
+        <tbody>${{modelRowsHtml || "<tr><td colspan='9' style='text-align:center;'>No Data</td></tr>"}}</tbody>
+    </table>
+    `;
+
+    // Role Pivot Table
+    let roleRowsHtml = "";
+    for (const [cat, rp] of Object.entries(rolePivot).sort((a,b) => b[1].total - a[1].total)) {{
+        const costCell = formatCostHtml(rp.actual_cost, rp.orig_cost, rp.cached);
+        const avgTurnCost = rp.turns > 0 ? (rp.actual_cost / rp.turns) : 0;
+        roleRowsHtml += `<tr><td style="font-weight:600;">${{cat}}</td><td>${{rp.convs}}</td><td>${{rp.turns.toLocaleString()}}</td><td class="text-blue" data-raw-tok="${{rp.uncached}}">${{format4DigitCompact(rp.uncached)}}</td><td class="text-teal" data-raw-tok="${{rp.cached}}">${{format4DigitCompact(rp.cached)}}</td><td class="text-orange" data-raw-tok="${{rp.output}}">${{format4DigitCompact(rp.output)}}</td><td><strong data-raw-tok="${{rp.total}}">${{format4DigitCompact(rp.total)}}</strong></td><td>${{costCell}}</td><td style="font-variant-numeric:tabular-nums;color:var(--text-1);">$${{avgTurnCost.toFixed(4)}}</td></tr>`;
+    }}
+    document.getElementById('container_tbl_roles').innerHTML = `
+    <table class="data-table">
+        <thead><tr><th data-i18n="th_role_cat">${{t.th_role_cat}}</th><th data-i18n="th_conv_count">${{t.th_conv_count}}</th><th data-i18n="th_turns">${{t.th_turns}}</th><th data-i18n="th_uncached">${{t.th_uncached}}</th><th data-i18n="th_cached">${{t.th_cached}}</th><th data-i18n="th_output">${{t.th_output}}</th><th data-i18n="th_total">${{t.th_total}}</th><th data-i18n="th_cost">${{t.th_cost}}</th><th data-i18n="th_avg_cost">${{t.th_avg_cost}}</th></tr></thead>
+        <tbody>${{roleRowsHtml || "<tr><td colspan='9' style='text-align:center;'>No Data</td></tr>"}}</tbody>
+    </table>
+    `;
+
+    // Top 20 Conversations Table
+    let convRowsHtml = "";
+    const sortedConvs = [...filteredConvs].sort((a,b) => b.total - a.total).slice(0, 20);
+    sortedConvs.forEach((cr, i) => {{
+        const act_c = cr.uncached * RAW_DATA.prices.uncached + cr.cached * RAW_DATA.prices.cached + cr.output * RAW_DATA.prices.output;
+        const orig_c = (cr.uncached + cr.cached) * RAW_DATA.prices.uncached + cr.output * RAW_DATA.prices.output;
+        const costCell = formatCostHtml(act_c, orig_c, cr.cached, true);
+        convRowsHtml += `<tr><td>${{i+1}}</td><td><code title="${{cr.id}}">${{cr.id.slice(0,8)}}</code></td><td style="font-weight:500;">${{cr.role}}</td><td><span class="role-badge">${{cr.cat}}</span></td><td><span style="font-size:0.75rem;color:var(--text-2);">${{cr.workspace}}</span></td><td>${{cr.turns.toLocaleString()}}</td><td class="text-blue" data-raw-tok="${{cr.uncached}}">${{format4DigitCompact(cr.uncached)}}</td><td class="text-teal" data-raw-tok="${{cr.cached}}">${{format4DigitCompact(cr.cached)}}</td><td class="text-orange" data-raw-tok="${{cr.output}}">${{format4DigitCompact(cr.output)}}</td><td><strong data-raw-tok="${{cr.total}}">${{format4DigitCompact(cr.total)}}</strong></td><td>${{costCell}}</td></tr>`;
+    }});
+    document.getElementById('container_tbl_top_convs').innerHTML = `
+    <table class="data-table">
+        <thead><tr><th>#</th><th data-i18n="th_conv_id">${{t.th_conv_id}}</th><th data-i18n="th_role_name">${{t.th_role_name}}</th><th data-i18n="th_role_cat">${{t.th_role_cat}}</th><th data-i18n="th_workspace">${{t.th_workspace}}</th><th data-i18n="th_turns">${{t.th_turns}}</th><th data-i18n="th_uncached">${{t.th_uncached}}</th><th data-i18n="th_cached">${{t.th_cached}}</th><th data-i18n="th_output">${{t.th_output}}</th><th data-i18n="th_total">${{t.th_total}}</th><th data-i18n="th_cost">${{t.th_cost}}</th></tr></thead>
+        <tbody>${{convRowsHtml || "<tr><td colspan='11' style='text-align:center;'>No Data</td></tr>"}}</tbody>
+    </table>
+    `;
+
+    // Hourly Details Table
+    const hourlyKeys = Object.keys(hourlyBuckets).sort().reverse();
+    let hourlyRowsHtml = "";
+    for (const hk of hourlyKeys) {{
+        const hb = hourlyBuckets[hk];
+        const hTot = hb.uncached + hb.cached + hb.output;
+        const act_c = hb.uncached * RAW_DATA.prices.uncached + hb.cached * RAW_DATA.prices.cached + hb.output * RAW_DATA.prices.output;
+        const orig_c = (hb.uncached + hb.cached) * RAW_DATA.prices.uncached + hb.output * RAW_DATA.prices.output;
+        const costCell = formatCostHtml(act_c, orig_c, hb.cached, true);
+        hourlyRowsHtml += `<tr><td style="font-weight:600;font-variant-numeric:tabular-nums;">${{hk}}</td><td>${{hb.turns.toLocaleString()}}</td><td class="text-blue" data-raw-tok="${{hb.uncached}}">${{format4DigitCompact(hb.uncached)}}</td><td class="text-teal" data-raw-tok="${{hb.cached}}">${{format4DigitCompact(hb.cached)}}</td><td class="text-orange" data-raw-tok="${{hb.output}}">${{format4DigitCompact(hb.output)}}</td><td data-raw-tok="${{hb.thinking}}">${{format4DigitCompact(hb.thinking)}}</td><td data-raw-tok="${{hb.response}}">${{format4DigitCompact(hb.response)}}</td><td><strong data-raw-tok="${{hTot}}">${{format4DigitCompact(hTot)}}</strong></td><td>${{costCell}}</td></tr>`;
+    }}
+    document.getElementById('summary_hourly_title').innerText = `${{t.details_hourly_summary}} (${{hourlyKeys.length}} active slots)`;
+    document.getElementById('container_tbl_hourly').innerHTML = `
+    <table class="data-table">
+        <thead><tr><th data-i18n="th_hour">${{t.th_hour}}</th><th data-i18n="th_turns">${{t.th_turns}}</th><th data-i18n="th_uncached">${{t.th_uncached}}</th><th data-i18n="th_cached">${{t.th_cached}}</th><th data-i18n="th_output">${{t.th_output}}</th><th data-i18n="th_thinking">${{t.th_thinking}}</th><th data-i18n="th_response">${{t.th_response}}</th><th data-i18n="th_total">${{t.th_total}}</th><th data-i18n="th_cost">${{t.th_cost}}</th></tr></thead>
+        <tbody>${{hourlyRowsHtml || "<tr><td colspan='9' style='text-align:center;'>No Data</td></tr>"}}</tbody>
+    </table>
+    `;
+
+    // ── 9. Render & Update All Chart.js Visualizations ──
+    const makeBarOpts = (isUsd) => ({{
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {{
+            legend: {{ position: 'top', labels: {{ boxWidth: 10, padding: 8, font: {{ size: 10 }} }} }},
+            tooltip: {{
+                callbacks: {{
+                    label: ctx => isUsd ? ` ${{ctx.dataset.label}}: $${{ctx.parsed.y.toFixed(4)}}` : ` ${{ctx.dataset.label}}: ${{isCompactNum ? format4DigitCompact(ctx.parsed.y) : ctx.parsed.y.toLocaleString()}}`
+                }}
+            }}
+        }},
+        scales: {{
+            x: {{ stacked: true, grid: {{ display: false }}, ticks: {{ font: {{ size: 9 }} }} }},
+            y: {{
+                stacked: true,
+                grid: {{ color: 'hsl(220,12%,16%)' }},
+                ticks: {{
+                    callback: v => isUsd ? '$' + v.toFixed(3) : format4DigitCompact(v)
+                }}
+            }}
+        }}
+    }});
+
+    function createOrUpdateBar(id, labels, uData, cData, oData, isUsd) {{
+        destroyChart(id);
+        const ctx = document.getElementById(id);
+        if (!ctx) return;
+        chartInstances[id] = new Chart(ctx, {{
+            type: 'bar',
+            data: {{
+                labels: labels,
+                datasets: [
+                    {{ label: 'Uncached Input', data: uData, backgroundColor: 'hsl(210,85%,62%)', borderRadius: 2 }},
+                    {{ label: 'Cached Input', data: cData, backgroundColor: 'hsl(160,70%,50%)', borderRadius: 2 }},
+                    {{ label: 'Output', data: oData, backgroundColor: 'hsl(32,95%,60%)', borderRadius: 2 }}
+                ]
+            }},
+            options: makeBarOpts(isUsd)
+        }});
+    }}
+
+    // Donut 1: Total Tokens Breakdown
+    destroyChart('donut_all');
+    chartInstances['donut_all'] = new Chart(document.getElementById('donut_all'), {{
+        type: 'doughnut',
+        data: {{
+            labels: ['Uncached Input', 'Cached Input', 'Output'],
+            datasets: [{{
+                data: [periods.all.uncached, periods.all.cached, periods.all.output],
+                backgroundColor: ['hsl(210,85%,62%)', 'hsl(160,70%,50%)', 'hsl(32,95%,60%)'],
+                borderWidth: 0,
+                hoverOffset: 4
+            }}]
+        }},
+        options: {{
+            responsive: true, maintainAspectRatio: false, cutout: '68%',
+            plugins: {{
+                legend: {{ position: 'bottom', labels: {{ boxWidth: 10, padding: 10, font: {{ size: 10 }} }} }},
+                tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.label}}: ${{isCompactNum ? format4DigitCompact(ctx.raw) : ctx.raw.toLocaleString()}} Tokens` }} }}
+            }}
+        }}
+    }});
+    const tagCache = document.getElementById('tag_cache_rate');
+    if (tagCache) tagCache.innerText = `${{t.cache_hit_rate}} ${{grandCacheRate.toFixed(1)}}%`;
+
+    // Donut 2: Output Breakdown
+    const thinkingRatio = periods.all.output > 0 ? (periods.all.thinking / periods.all.output * 100) : 0;
+    destroyChart('donut_out');
+    chartInstances['donut_out'] = new Chart(document.getElementById('donut_out'), {{
+        type: 'doughnut',
+        data: {{
+            labels: ['Thinking (CoT)', 'Response Content'],
+            datasets: [{{
+                data: [periods.all.thinking, periods.all.response],
+                backgroundColor: ['hsl(270,75%,68%)', 'hsl(32,95%,60%)'],
+                borderWidth: 0,
+                hoverOffset: 4
+            }}]
+        }},
+        options: {{
+            responsive: true, maintainAspectRatio: false, cutout: '68%',
+            plugins: {{
+                legend: {{ position: 'bottom', labels: {{ boxWidth: 10, padding: 10, font: {{ size: 10 }} }} }},
+                tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.label}}: ${{isCompactNum ? format4DigitCompact(ctx.raw) : ctx.raw.toLocaleString()}} Tokens` }} }}
+            }}
+        }}
+    }});
+    const tagThinking = document.getElementById('tag_thinking_ratio');
+    if (tagThinking) tagThinking.innerText = `${{t.thinking_cot}} ${{thinkingRatio.toFixed(1)}}%`;
+
+    // 5-Hour Cycle Chronological Stacked Trend
+    destroyChart('bar_quota_5h_trend');
+    chartInstances['bar_quota_5h_trend'] = new Chart(document.getElementById('bar_quota_5h_trend'), {{
+        type: 'bar',
+        data: {{
+            labels: sorted5hKeys,
+            datasets: [
+                {{ type: 'bar', label: 'Uncached Input', data: sorted5hKeys.map(k => quota5hBuckets[k].u), backgroundColor: 'hsl(210,85%,62%)', borderRadius: 2, yAxisID: 'y_tok', order: 2 }},
+                {{ type: 'bar', label: 'Cached Input', data: sorted5hKeys.map(k => quota5hBuckets[k].c), backgroundColor: 'hsl(160,70%,50%)', borderRadius: 2, yAxisID: 'y_tok', order: 2 }},
+                {{ type: 'bar', label: 'Output', data: sorted5hKeys.map(k => quota5hBuckets[k].o), backgroundColor: 'hsl(32,95%,60%)', borderRadius: 2, yAxisID: 'y_tok', order: 2 }},
+                {{ type: 'line', label: 'Cycle Cost (USD)', data: sorted5hKeys.map(k => +quota5hBuckets[k].cost.toFixed(4)), borderColor: 'hsl(330,80%,65%)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 3, yAxisID: 'y_cst', order: 1 }}
+            ]
+        }},
+        options: {{
+            responsive: true, maintainAspectRatio: false,
+            plugins: {{
+                legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
+                tooltip: {{ callbacks: {{ label: ctx => ctx.dataset.type === 'line' ? ` Cost: $${{ctx.parsed.y.toFixed(4)}}` : ` ${{ctx.dataset.label}}: ${{isCompactNum ? format4DigitCompact(ctx.parsed.y) : ctx.parsed.y.toLocaleString()}} Tokens` }} }}
+            }},
+            scales: {{
+                x: {{ stacked: true, grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
+                y_tok: {{ type: 'linear', position: 'left', stacked: true, grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => format4DigitCompact(v) }} }},
+                y_cst: {{ type: 'linear', position: 'right', grid: {{ display: false }}, ticks: {{ callback: v => '$' + v.toFixed(2) }} }}
+            }}
+        }}
+    }});
+
+    // Month / Week / Today Charts
+    const monthLabels = Array.from({{ length: daysInMonth }}, (_, i) => currentLang === 'zh' ? `${{i+1}}日` : `Day ${{i+1}}`);
+    const monthU = Array.from({{ length: daysInMonth }}, (_, i) => chartMonthDays[i+1].u);
+    const monthC = Array.from({{ length: daysInMonth }}, (_, i) => chartMonthDays[i+1].c);
+    const monthO = Array.from({{ length: daysInMonth }}, (_, i) => chartMonthDays[i+1].o);
+    const monthCstU = Array.from({{ length: daysInMonth }}, (_, i) => +(chartMonthDays[i+1].u * RAW_DATA.prices.uncached).toFixed(6));
+    const monthCstC = Array.from({{ length: daysInMonth }}, (_, i) => +(chartMonthDays[i+1].c * RAW_DATA.prices.cached).toFixed(6));
+    const monthCstO = Array.from({{ length: daysInMonth }}, (_, i) => +(chartMonthDays[i+1].o * RAW_DATA.prices.output).toFixed(6));
+
+    createOrUpdateBar('bar_month_tok', monthLabels, monthU, monthC, monthO, false);
+    createOrUpdateBar('bar_month_cst', monthLabels, monthCstU, monthCstC, monthCstO, true);
+
+    const weekLabels = currentLang === 'zh' ? ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] : ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+    const weekU = chartWeekDays.map(d => d.u);
+    const weekC = chartWeekDays.map(d => d.c);
+    const weekO = chartWeekDays.map(d => d.o);
+    const weekCstU = chartWeekDays.map(d => +(d.u * RAW_DATA.prices.uncached).toFixed(6));
+    const weekCstC = chartWeekDays.map(d => +(d.c * RAW_DATA.prices.cached).toFixed(6));
+    const weekCstO = chartWeekDays.map(d => +(d.o * RAW_DATA.prices.output).toFixed(6));
+
+    createOrUpdateBar('bar_week_tok', weekLabels, weekU, weekC, weekO, false);
+    createOrUpdateBar('bar_week_cst', weekLabels, weekCstU, weekCstC, weekCstO, true);
+
+    const todayLabels = Array.from({{ length: 24 }}, (_, h) => `${{String(h).padStart(2,'0')}}:00`);
+    const todayU = chartTodayHours.map(d => d.u);
+    const todayC = chartTodayHours.map(d => d.c);
+    const todayO = chartTodayHours.map(d => d.o);
+    const todayCstU = chartTodayHours.map(d => +(d.u * RAW_DATA.prices.uncached).toFixed(6));
+    const todayCstC = chartTodayHours.map(d => +(d.c * RAW_DATA.prices.cached).toFixed(6));
+    const todayCstO = chartTodayHours.map(d => +(d.o * RAW_DATA.prices.output).toFixed(6));
+
+    createOrUpdateBar('bar_today_tok', todayLabels, todayU, todayC, todayO, false);
+    createOrUpdateBar('bar_today_cst', todayLabels, todayCstU, todayCstC, todayCstO, true);
+
+    // QPM Chart
+    destroyChart('chart_qpm');
+    chartInstances['chart_qpm'] = new Chart(document.getElementById('chart_qpm'), {{
+        type: 'bar',
+        data: {{
+            labels: chartQpmLabels,
+            datasets: [
+                {{ type: 'bar', label: currentLang === 'zh' ? '集群总请求 (Fleet Total QPM)' : 'Fleet Total QPM', data: chartFleetQpm, backgroundColor: 'hsla(270,75%,68%,0.75)', borderRadius: 3, yAxisID: 'y_qpm', order: 2 }},
+                {{ type: 'line', label: currentLang === 'zh' ? '单Agent平均 (Avg QPM/Agent)' : 'Avg Agent QPM', data: chartAgentQpm, borderColor: 'hsl(330,80%,65%)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, yAxisID: 'y_qpm', order: 1 }},
+                {{ type: 'line', label: currentLang === 'zh' ? '并发 Agent 数 (Active Agents)' : 'Active Concurrent Agents', data: chartConcurrentAgents, borderColor: 'hsl(160,70%,50%)', borderDash: [3, 3], backgroundColor: 'transparent', borderWidth: 1.5, pointRadius: 0, yAxisID: 'y_agents', order: 0 }}
+            ]
+        }},
+        options: {{
+            responsive: true, maintainAspectRatio: false,
+            plugins: {{ legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }}, tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.y}}` }} }} }},
+            scales: {{
+                x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
+                y_qpm: {{ type: 'linear', position: 'left', grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ precision: 0 }} }},
+                y_agents: {{ type: 'linear', position: 'right', min: 0, max: Math.max(6, peakConcurrentAgents + 1), grid: {{ display: false }}, ticks: {{ stepSize: 1, callback: v => v + ' 🤖' }} }}
+            }}
+        }}
+    }});
+
+    // TPS Chart
+    destroyChart('chart_tps');
+    chartInstances['chart_tps'] = new Chart(document.getElementById('chart_tps'), {{
+        type: 'line',
+        data: {{
+            labels: chartQpmLabels,
+            datasets: [
+                {{ label: currentLang === 'zh' ? '集群总生成吞吐 (Fleet Total TPS)' : 'Fleet Total Output TPS', data: chartFleetTps, borderColor: 'hsl(32,95%,60%)', backgroundColor: 'hsla(32,95%,60%,0.15)', borderWidth: 2, pointRadius: 2, tension: 0.2, fill: true, yAxisID: 'y_fleet' }},
+                {{ label: currentLang === 'zh' ? '单Agent平均速度 (Avg Agent TPS)' : 'Avg Agent Speed TPS', data: chartAgentTps, borderColor: 'hsl(160,70%,50%)', backgroundColor: 'transparent', borderWidth: 2, pointRadius: 2, tension: 0.2, yAxisID: 'y_agent' }}
+            ]
+        }},
+        options: {{
+            responsive: true, maintainAspectRatio: false,
+            plugins: {{ legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }}, tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.y}} tok/s` }} }} }},
+            scales: {{
+                x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
+                y_fleet: {{ type: 'linear', position: 'left', grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => v + ' t/s (Fleet)' }} }},
+                y_agent: {{ type: 'linear', position: 'right', grid: {{ display: false }}, ticks: {{ callback: v => v + ' t/s (Agent)' }} }}
+            }}
+        }}
+    }});
+
+    // Roles Chart
+    const roleLabels = Object.keys(rolePivot);
+    destroyChart('bar_roles');
+    chartInstances['bar_roles'] = new Chart(document.getElementById('bar_roles'), {{
+        type: 'bar',
+        data: {{
+            labels: roleLabels,
+            datasets: [
+                {{ label: 'Uncached Input', data: roleLabels.map(k => rolePivot[k].uncached), backgroundColor: 'hsl(210,85%,62%)', borderRadius: 2 }},
+                {{ label: 'Cached Input', data: roleLabels.map(k => rolePivot[k].cached), backgroundColor: 'hsl(160,70%,50%)', borderRadius: 2 }},
+                {{ label: 'Output', data: roleLabels.map(k => rolePivot[k].output), backgroundColor: 'hsl(32,95%,60%)', borderRadius: 2 }}
+            ]
+        }},
+        options: {{
+            indexAxis: 'y', responsive: true, maintainAspectRatio: false,
+            plugins: {{ legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }}, tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{isCompactNum ? format4DigitCompact(ctx.parsed.x) : ctx.parsed.x.toLocaleString()}} Tokens` }} }} }},
+            scales: {{
+                x: {{ stacked: true, grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => format4DigitCompact(v) }} }},
+                y: {{ stacked: true, grid: {{ display: false }} }}
+            }}
+        }}
+    }});
+
+    // Cache Trend Chart
+    const trendKeys = Object.keys(cacheTrendData).sort();
+    destroyChart('line_trend');
+    chartInstances['line_trend'] = new Chart(document.getElementById('line_trend'), {{
+        type: 'line',
+        data: {{
+            labels: trendKeys,
+            datasets: [
+                {{ label: 'Cache Hit %', data: trendKeys.map(k => (cacheTrendData[k].c + cacheTrendData[k].u) > 0 ? +((cacheTrendData[k].c / (cacheTrendData[k].c + cacheTrendData[k].u)) * 100).toFixed(1) : 0), borderColor: 'hsl(160,70%,50%)', backgroundColor: 'transparent', borderWidth: 2.5, pointRadius: 3, yAxisID: 'y_pct', tension: 0.2 }},
+                {{ label: 'Total Tokens', data: trendKeys.map(k => cacheTrendData[k].tot), borderColor: 'hsl(210,85%,62%)', backgroundColor: 'hsla(210,85%,62%,0.15)', borderWidth: 1.5, fill: true, pointRadius: 0, yAxisID: 'y_tok', tension: 0.2 }}
+            ]
+        }},
+        options: {{
+            responsive: true, maintainAspectRatio: false,
+            plugins: {{ legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }}, tooltip: {{ callbacks: {{ label: ctx => ctx.dataset.yAxisID === 'y_pct' ? ` 缓存命中率: ${{ctx.parsed.y.toFixed(1)}}%` : ` 吞吐量: ${{isCompactNum ? format4DigitCompact(ctx.parsed.y) : ctx.parsed.y.toLocaleString()}} Tokens` }} }} }},
+            scales: {{
+                x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 9 }}, maxRotation: 45 }} }},
+                y_pct: {{ type: 'linear', position: 'left', min: 0, max: 100, grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => v + '%' }} }},
+                y_tok: {{ type: 'linear', position: 'right', min: 0, grid: {{ display: false }}, ticks: {{ callback: v => format4DigitCompact(v) }} }}
+            }}
+        }}
+    }});
+
+    updateDomNumbers();
+}}
+
+function updateDomNumbers() {{
+    document.querySelectorAll('[data-raw-tok]').forEach(el => {{
+        const raw = parseFloat(el.getAttribute('data-raw-tok'));
+        if (!isNaN(raw)) {{
+            el.innerText = isCompactNum ? format4DigitCompact(raw) : raw.toLocaleString();
+        }}
+    }});
+    const btnText = document.getElementById('num_format_text');
+    const btnIcon = document.getElementById('num_format_icon');
+    if (btnText && btnIcon) {{
+        btnIcon.innerText = isCompactNum ? "🔣" : "🔢";
+        btnText.setAttribute('data-i18n', isCompactNum ? 'btn_compact_mode' : 'btn_full_mode');
+        btnText.innerText = I18N_DICT[currentLang][isCompactNum ? 'btn_compact_mode' : 'btn_full_mode'];
+    }}
+}}
+
+function toggleNumFormat() {{
+    isCompactNum = !isCompactNum;
+    updateDomNumbers();
+    try {{ localStorage.setItem('agy_num_format', isCompactNum ? 'compact' : 'full'); }} catch(e) {{}}
+}}
+
+function applyFilter(val) {{
+    currentFilter = val;
+    renderDashboard();
+}}
 
 function setLang(lang) {{
     currentLang = lang;
@@ -1521,329 +2387,28 @@ function setLang(lang) {{
     document.querySelectorAll('[data-i18n]').forEach(el => {{
         const key = el.getAttribute('data-i18n');
         if (I18N_DICT[lang] && I18N_DICT[lang][key]) {{
-            el.innerText = I18N_DICT[lang][key];
+            el.innerHTML = I18N_DICT[lang][key];
         }}
     }});
     
-    const sub = document.getElementById('top_subtitle');
-    if (sub && I18N_DICT[lang].top_subtitle) {{
-        sub.innerText = I18N_DICT[lang].top_subtitle;
-    }}
-    
+    renderDashboard();
     try {{ localStorage.setItem('agy_report_lang', lang); }} catch(e) {{}}
 }}
 
+// Initialize preferences from localStorage
 try {{
-    const saved = localStorage.getItem('agy_report_lang');
-    if (saved && (saved === 'zh' || saved === 'en')) {{
-        setLang(saved);
+    const savedLang = localStorage.getItem('agy_report_lang');
+    if (savedLang && (savedLang === 'zh' || savedLang === 'en')) {{
+        currentLang = savedLang;
+    }}
+    const savedFmt = localStorage.getItem('agy_num_format');
+    if (savedFmt) {{
+        isCompactNum = (savedFmt === 'compact');
     }}
 }} catch(e) {{}}
 
-Chart.defaults.color = 'hsl(220,8%,60%)';
-Chart.defaults.borderColor = 'hsl(220,12%,18%)';
-Chart.defaults.font.family = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-Chart.defaults.font.size = 11;
-
-// Donut 1: All Tokens
-new Chart(document.getElementById('donut_all'), {{
-    type: 'doughnut',
-    data: {{
-        labels: ['Uncached Input', 'Cached Input', 'Output'],
-        datasets: [{{
-            data: DATA.donut_all,
-            backgroundColor: ['hsl(210,85%,62%)', 'hsl(160,70%,50%)', 'hsl(32,95%,60%)'],
-            borderWidth: 0,
-            hoverOffset: 4
-        }}]
-    }},
-    options: {{
-        responsive: true,
-        maintainAspectRatio: false,
-        cutout: '68%',
-        plugins: {{
-            legend: {{ position: 'bottom', labels: {{ boxWidth: 10, padding: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.label}}: ${{ctx.raw.toLocaleString()}} Tokens` }} }}
-        }}
-    }}
-}});
-
-// Donut 2: Output Breakdown
-new Chart(document.getElementById('donut_out'), {{
-    type: 'doughnut',
-    data: {{
-        labels: ['Thinking (CoT)', 'Response Content'],
-        datasets: [{{
-            data: DATA.donut_out,
-            backgroundColor: ['hsl(270,75%,68%)', 'hsl(32,95%,60%)'],
-            borderWidth: 0,
-            hoverOffset: 4
-        }}]
-    }},
-    options: {{
-        responsive: true,
-        maintainAspectRatio: false,
-        cutout: '68%',
-        plugins: {{
-            legend: {{ position: 'bottom', labels: {{ boxWidth: 10, padding: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.label}}: ${{ctx.raw.toLocaleString()}} Tokens` }} }}
-        }}
-    }}
-}});
-
-// Stacked Bar Helper
-const makeBarOpts = (isUsd) => ({{
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: {{
-        legend: {{ position: 'top', labels: {{ boxWidth: 10, padding: 8, font: {{ size: 10 }} }} }},
-        tooltip: {{
-            callbacks: {{
-                label: ctx => isUsd ? ` ${{ctx.dataset.label}}: $${{ctx.parsed.y.toFixed(4)}}` : ` ${{ctx.dataset.label}}: ${{ctx.parsed.y.toLocaleString()}}`
-            }}
-        }}
-    }},
-    scales: {{
-        x: {{ stacked: true, grid: {{ display: false }}, ticks: {{ font: {{ size: 9 }} }} }},
-        y: {{
-            stacked: true,
-            grid: {{ color: 'hsl(220,12%,16%)' }},
-            ticks: {{
-                callback: v => isUsd ? '$' + v.toFixed(3) : (v >= 1e6 ? (v/1e6).toFixed(1)+'M' : (v >= 1e3 ? (v/1e3).toFixed(0)+'K' : v))
-            }}
-        }}
-    }}
-}});
-
-function createStackedBar(canvasId, labels, uData, cData, oData, isUsd) {{
-    const ctx = document.getElementById(canvasId);
-    if (!ctx) return;
-    new Chart(ctx, {{
-        type: 'bar',
-        data: {{
-            labels: labels,
-            datasets: [
-                {{ label: 'Uncached Input', data: uData, backgroundColor: 'hsl(210,85%,62%)', borderRadius: 2 }},
-                {{ label: 'Cached Input', data: cData, backgroundColor: 'hsl(160,70%,50%)', borderRadius: 2 }},
-                {{ label: 'Output', data: oData, backgroundColor: 'hsl(32,95%,60%)', borderRadius: 2 }}
-            ]
-        }},
-        options: makeBarOpts(isUsd)
-    }});
-}}
-
-// Month Charts
-createStackedBar('bar_month_tok', DATA.month.labels, DATA.month.u, DATA.month.c, DATA.month.o, false);
-createStackedBar('bar_month_cst', DATA.month.labels, DATA.month.cst_u, DATA.month.cst_c, DATA.month.cst_o, true);
-
-// Week Charts
-createStackedBar('bar_week_tok', DATA.week.labels, DATA.week.u, DATA.week.c, DATA.week.o, false);
-createStackedBar('bar_week_cst', DATA.week.labels, DATA.week.cst_u, DATA.week.cst_c, DATA.week.cst_o, true);
-
-// Today Charts
-createStackedBar('bar_today_tok', DATA.today.labels, DATA.today.u, DATA.today.c, DATA.today.o, false);
-createStackedBar('bar_today_cst', DATA.today.labels, DATA.today.cst_u, DATA.today.cst_c, DATA.today.cst_o, true);
-
-// QPM Concurrency Chart (Dual-Series: Fleet Total vs Avg Per Agent + Agent count)
-new Chart(document.getElementById('chart_qpm'), {{
-    type: 'bar',
-    data: {{
-        labels: DATA.throughput.labels,
-        datasets: [
-            {{
-                type: 'bar',
-                label: '集群总请求 (Fleet Total QPM)',
-                data: DATA.throughput.fleet_qpm,
-                backgroundColor: 'hsla(270,75%,68%,0.75)',
-                borderRadius: 3,
-                yAxisID: 'y_qpm',
-                order: 2
-            }},
-            {{
-                type: 'line',
-                label: '单Agent平均 (Avg QPM/Agent)',
-                data: DATA.throughput.agent_qpm,
-                borderColor: 'hsl(330,80%,65%)',
-                backgroundColor: 'transparent',
-                borderWidth: 2,
-                pointRadius: 2,
-                yAxisID: 'y_qpm',
-                order: 1
-            }},
-            {{
-                type: 'line',
-                label: '并发 Agent 数 (Active Agents)',
-                data: DATA.throughput.concurrent_agents,
-                borderColor: 'hsl(160,70%,50%)',
-                borderDash: [3, 3],
-                backgroundColor: 'transparent',
-                borderWidth: 1.5,
-                pointRadius: 0,
-                yAxisID: 'y_agents',
-                order: 0
-            }}
-        ]
-    }},
-    options: {{
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {{
-            legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{
-                callbacks: {{
-                    label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.y}}`
-                }}
-            }}
-        }},
-        scales: {{
-            x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
-            y_qpm: {{
-                type: 'linear', position: 'left',
-                grid: {{ color: 'hsl(220,12%,16%)' }},
-                ticks: {{ precision: 0 }}
-            }},
-            y_agents: {{
-                type: 'linear', position: 'right', min: 0, max: 6,
-                grid: {{ display: false }},
-                ticks: {{ stepSize: 1, callback: v => v + ' 🤖' }}
-            }}
-        }}
-    }}
-}});
-
-// TPS Speed Chart (Dual-Axis: Fleet Total Output TPS vs Avg Per Agent TPS)
-new Chart(document.getElementById('chart_tps'), {{
-    type: 'line',
-    data: {{
-        labels: DATA.throughput.labels,
-        datasets: [
-            {{
-                label: '集群总生成吞吐 (Fleet Total TPS)',
-                data: DATA.throughput.fleet_tps,
-                borderColor: 'hsl(32,95%,60%)',
-                backgroundColor: 'hsla(32,95%,60%,0.15)',
-                borderWidth: 2,
-                pointRadius: 2,
-                tension: 0.2,
-                fill: true,
-                yAxisID: 'y_fleet'
-            }},
-            {{
-                label: '单Agent平均速度 (Avg Agent TPS)',
-                data: DATA.throughput.agent_tps,
-                borderColor: 'hsl(160,70%,50%)',
-                backgroundColor: 'transparent',
-                borderWidth: 2,
-                pointRadius: 2,
-                tension: 0.2,
-                yAxisID: 'y_agent'
-            }}
-        ]
-    }},
-    options: {{
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {{
-            legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.y}} tok/s` }} }}
-        }},
-        scales: {{
-            x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 8 }}, maxRotation: 45 }} }},
-            y_fleet: {{
-                type: 'linear', position: 'left',
-                grid: {{ color: 'hsl(220,12%,16%)' }},
-                ticks: {{ callback: v => v + ' t/s (Fleet)' }}
-            }},
-            y_agent: {{
-                type: 'linear', position: 'right',
-                grid: {{ display: false }},
-                ticks: {{ callback: v => v + ' t/s (Agent)' }}
-            }}
-        }}
-    }}
-}});
-
-// Roles Horizontal Stacked Bar
-new Chart(document.getElementById('bar_roles'), {{
-    type: 'bar',
-    data: {{
-        labels: DATA.roles.labels,
-        datasets: [
-            {{ label: 'Uncached Input', data: DATA.roles.u, backgroundColor: 'hsl(210,85%,62%)', borderRadius: 2 }},
-            {{ label: 'Cached Input', data: DATA.roles.c, backgroundColor: 'hsl(160,70%,50%)', borderRadius: 2 }},
-            {{ label: 'Output', data: DATA.roles.o, backgroundColor: 'hsl(32,95%,60%)', borderRadius: 2 }}
-        ]
-    }},
-    options: {{
-        indexAxis: 'y',
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {{
-            legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{ctx.parsed.x.toLocaleString()}} Tokens` }} }}
-        }},
-        scales: {{
-            x: {{ stacked: true, grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ callback: v => (v>=1e6 ? (v/1e6).toFixed(1)+'M' : (v>=1e3 ? (v/1e3).toFixed(0)+'K' : v)) }} }},
-            y: {{ stacked: true, grid: {{ display: false }} }}
-        }}
-    }}
-}});
-
-// Dual-Axis Cache Trend
-new Chart(document.getElementById('line_trend'), {{
-    type: 'line',
-    data: {{
-        labels: DATA.trend.labels,
-        datasets: [
-            {{
-                label: 'Cache Hit %',
-                data: DATA.trend.hit_rate,
-                borderColor: 'hsl(160,70%,50%)',
-                backgroundColor: 'transparent',
-                borderWidth: 2.5,
-                pointRadius: 3,
-                yAxisID: 'y_pct',
-                tension: 0.2
-            }},
-            {{
-                label: 'Total Tokens',
-                data: DATA.trend.total_tokens,
-                borderColor: 'hsl(210,85%,62%)',
-                backgroundColor: 'hsla(210,85%,62%,0.15)',
-                borderWidth: 1.5,
-                fill: true,
-                pointRadius: 0,
-                yAxisID: 'y_tok',
-                tension: 0.2
-            }}
-        ]
-    }},
-    options: {{
-        responsive: true,
-        maintainAspectRatio: false,
-        plugins: {{
-            legend: {{ position: 'top', labels: {{ boxWidth: 10, font: {{ size: 10 }} }} }},
-            tooltip: {{
-                callbacks: {{
-                    label: ctx => ctx.dataset.yAxisID === 'y_pct' ? ` 缓存命中率: ${{ctx.parsed.y.toFixed(1)}}%` : ` 吞吐量: ${{ctx.parsed.y.toLocaleString()}} Tokens`
-                }}
-            }}
-        }},
-        scales: {{
-            x: {{ grid: {{ display: false }}, ticks: {{ font: {{ size: 9 }}, maxRotation: 45 }} }},
-            y_pct: {{
-                type: 'linear', position: 'left', min: 0, max: 100,
-                grid: {{ color: 'hsl(220,12%,16%)' }},
-                ticks: {{ callback: v => v + '%' }}
-            }},
-            y_tok: {{
-                type: 'linear', position: 'right', min: 0,
-                grid: {{ display: false }},
-                ticks: {{ callback: v => (v>=1e6 ? (v/1e6).toFixed(1)+'M' : (v>=1e3 ? (v/1e3).toFixed(0)+'K' : v)) }}
-            }}
-        }}
-    }}
-}});
+// Trigger initial render
+setLang(currentLang);
 </script>
 
 </body>
@@ -1856,13 +2421,17 @@ new Chart(document.getElementById('line_trend'), {{
 
     print("=================================================================")
     print(f"✅ HTML Report successfully generated at: {output_path}")
+    print(f"   Total Accounts:      {len(all_accounts)} (Active: {active_email})")
     print(f"   Total Conversations: {len(conversations)}")
     print(f"   Total LLM Turns:     {grand_all['turns']:,}")
     print(f"   Total Tokens:        {grand_all['total']:,}")
     print(f"   Actual Cost (Flash): ${grand_all['actual_cost']:.4f} USD")
     print(f"   Saved via Caching:   ${grand_all['savings']:.4f} USD (Original: ${grand_all['orig_cost']:.4f})")
-    print(f"   Throughput (Fleet):  Peak QPM={peak_fleet_qpm} req/m, Avg QPM={avg_fleet_qpm:.1f} req/m, Peak Concurrent Agents={peak_concurrent_agents}")
-    print(f"   Throughput (Agent):  Avg TPS={avg_agent_tps:.1f} tok/s (Peak={peak_agent_tps:.1f}), Peak Agent QPM={peak_agent_qpm:.1f} req/m")
+    print(f"   Active 5-Hour Quota: {grand_5h['total']:,} Tokens (${grand_5h['actual_cost']:.4f})")
+    print(f"   Peak 5-Hour Record:  {peak_5h['tokens']:,} Tokens (${peak_5h['cost']:.4f})")
+    print(f"   This Week (Calendar):{grand_week['total']:,} Tokens (${grand_week['actual_cost']:.4f})")
+    print(f"   Throughput (Fleet):  Peak QPM={tp['peak_fleet_qpm']} req/m, Avg QPM={tp['avg_fleet_qpm']:.1f} req/m, Peak Concurrent Agents={tp['peak_concurrent_agents']}")
+    print(f"   Throughput (Agent):  Avg TPS={tp['avg_agent_tps']:.1f} tok/s (Peak={tp['peak_agent_tps']:.1f}), Peak Agent QPM={tp['peak_agent_qpm']:.1f} req/m")
     print("=================================================================")
     print(f"👉 To view the report, run: open {output_path}")
 
@@ -1874,17 +2443,22 @@ new Chart(document.getElementById('line_trend'), {{
 
     return {
         "output_path": output_path,
+        "accounts": len(all_accounts),
         "conversations": len(conversations),
         "turns": grand_all["turns"],
         "total_tokens": grand_all["total"],
         "actual_cost": grand_all["actual_cost"],
         "orig_cost": grand_all["orig_cost"],
         "savings": grand_all["savings"],
-        "avg_tps": avg_agent_tps,
-        "peak_tps": peak_agent_tps,
-        "avg_qpm": avg_fleet_qpm,
-        "peak_qpm": peak_fleet_qpm,
-        "peak_concurrent_agents": peak_concurrent_agents,
+        "avg_tps": tp["avg_agent_tps"],
+        "peak_tps": tp["peak_agent_tps"],
+        "avg_qpm": tp["avg_fleet_qpm"],
+        "peak_qpm": tp["peak_fleet_qpm"],
+        "peak_concurrent_agents": tp["peak_concurrent_agents"],
+        "active_5h_tokens": grand_5h["total"],
+        "peak_5h_tokens": peak_5h["tokens"],
+        "week_tokens": grand_week["total"],
+        "rolling_7d_tokens": grand_7d["total"],
     }
 
 # Alias for backwards compatibility

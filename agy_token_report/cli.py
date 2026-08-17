@@ -37,6 +37,12 @@ def main():
         help="Custom glob pattern for Antigravity SQLite conversation databases"
     )
     parser.add_argument(
+        "--tz", "--timezone",
+        default="auto",
+        dest="timezone",
+        help="Specify report timezone (e.g. 'auto', 'UTC', 'Asia/Shanghai', '+8', 'America/New_York', etc. default: 'auto')"
+    )
+    parser.add_argument(
         "-v", "--version",
         action="version",
         version=f"%(prog)s {__version__}"
@@ -45,7 +51,7 @@ def main():
     args = parser.parse_args()
 
     print("⏳ Scanning Antigravity SQLite conversation databases...")
-    res = generate_html_report(db_pattern=args.db_pattern, output_path=args.output)
+    res = generate_html_report(db_pattern=args.db_pattern, output_path=args.output, timezone=args.timezone)
 
     print("=================================================================")
     print(f"✅ HTML Report successfully generated at: {res['output_path']}")

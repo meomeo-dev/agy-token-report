@@ -710,9 +710,35 @@ def aggregate_dashboard_data(steps, conversations):
 
 # ─────────────────────────── HTML Report Generation ───────────────────────────
 
-def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_browser=False):
+def normalize_timezone(tz: str) -> str:
+    if not tz or tz.lower() == "auto":
+        return "auto"
+    t = tz.strip()
+    tz_map = {
+        "+8": "Asia/Shanghai",
+        "+08:00": "Asia/Shanghai",
+        "cst": "Asia/Shanghai",
+        "shanghai": "Asia/Shanghai",
+        "beijing": "Asia/Shanghai",
+        "utc": "UTC",
+        "gmt": "UTC",
+        "jst": "Asia/Tokyo",
+        "tokyo": "Asia/Tokyo",
+        "est": "America/New_York",
+        "edt": "America/New_York",
+        "pst": "America/Los_Angeles",
+        "pdt": "America/Los_Angeles",
+        "sgt": "Asia/Singapore",
+        "singapore": "Asia/Singapore",
+        "london": "Europe/London",
+    }
+    return tz_map.get(t.lower(), t)
+
+def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_browser=False, timezone="auto"):
     steps, conversations = extract_all_data(db_pattern=db_pattern)
     accounts_info, conv_summaries = load_accounts_and_projects()
+
+    normalized_tz = normalize_timezone(timezone)
 
     active_email = accounts_info.get("active") or "Default Account"
     all_accounts = accounts_info.get("accounts") or [active_email]
@@ -753,6 +779,7 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
         "active_account": active_email,
         "accounts": all_accounts,
         "workspaces": distinct_workspaces,
+        "default_timezone": normalized_tz,
         "prices": {
             "uncached": PRICE_UNCACHED,
             "cached": PRICE_CACHED,
@@ -782,6 +809,7 @@ def generate_html_report(db_pattern=None, output_path=DEFAULT_OUTPUT_PATH, open_
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Antigravity CLI — Token &amp; Cost Audit Dashboard</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js"></script>
 <style>
 :root {{
     --bg-0: hsl(220,18%,8%);
@@ -1019,6 +1047,189 @@ details > summary:hover {{ color: var(--accent); }}
     margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--bg-3);
     font-size: 0.75rem; color: var(--text-2); text-align: center;
 }}
+
+/* ── PC / Mobile View Switcher ── */
+.view-mode-switcher {{
+    display: inline-flex; background: var(--bg-2); border: 1px solid var(--bg-3);
+    border-radius: var(--radius-md); padding: 2px;
+}}
+.view-mode-btn {{
+    background: transparent; border: none; color: var(--text-2); font-size: 0.78rem;
+    font-weight: 600; padding: 5px 11px; border-radius: 6px; cursor: pointer; transition: all 0.2s ease;
+    display: inline-flex; align-items: center; gap: 5px;
+}}
+.view-mode-btn:hover {{ color: var(--text-0); }}
+.view-mode-btn.active {{
+    background: var(--accent-glow); color: var(--accent); border: 1px solid var(--accent);
+}}
+
+/* ── Mobile iPhone Simulator Frame ── */
+.mobile-simulator-wrapper {{
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-start;
+    padding: 10px 0 60px 0; min-height: 860px; margin: 0 auto; width: 100%;
+}}
+.mob-top-toolbar {{
+    display: flex; align-items: center; justify-content: space-between;
+    width: 393px; max-width: 100%; margin-bottom: 12px;
+    background: var(--bg-card); border: 1px solid var(--bg-3);
+    border-radius: var(--radius-md); padding: 8px 12px; gap: 8px; box-sizing: border-box;
+}}
+.mob-toolbar-group {{
+    display: flex; align-items: center; gap: 6px;
+}}
+.mob-toolbar-label {{
+    font-size: 0.75rem; color: var(--text-2); font-weight: 600; white-space: nowrap;
+}}
+.mob-ext-today-btn {{
+    background: var(--accent); color: hsl(220,18%,10%); border: none;
+    font-size: 0.72rem; font-weight: 700; padding: 4px 10px; border-radius: 6px;
+    cursor: pointer; white-space: nowrap; transition: all 0.15s ease;
+    display: inline-flex; align-items: center; gap: 4px; box-shadow: 0 0 10px var(--accent-glow);
+}}
+.mob-ext-today-btn:hover {{
+    transform: translateY(-1px); box-shadow: 0 0 14px var(--accent);
+}}
+.export-btn-group {{
+    display: inline-flex; background: var(--bg-2); border: 1px solid var(--bg-3);
+    border-radius: 6px; padding: 2px; gap: 2px;
+}}
+.btn-export {{
+    background: transparent; border: none; color: var(--text-1);
+    font-size: 0.72rem; font-weight: 700; padding: 3px 8px; border-radius: 4px;
+    cursor: pointer; transition: all 0.15s ease;
+}}
+.btn-export:hover {{ background: var(--bg-3); color: var(--accent); }}
+.btn-export.active {{ background: var(--accent); color: hsl(220,18%,10%); }}
+
+.iphone-frame {{
+    width: 393px; height: 852px; max-width: 100%;
+    background: var(--bg-0); border-radius: 48px;
+    border: 8px solid hsl(220,12%,18%);
+    box-shadow: 0 25px 60px -15px rgba(0,0,0,0.8), 0 0 0 1px hsla(220,10%,30%,0.4);
+    overflow: hidden; display: flex; flex-direction: column; position: relative;
+}}
+@media (max-width: 520px) {{
+    .mobile-simulator-wrapper {{ padding: 0; min-height: 100vh; }}
+    .mob-top-toolbar {{ width: 100%; border-radius: 0; border-left: none; border-right: none; }}
+    .iphone-frame {{ width: 100%; border: none; border-radius: 0; height: 100vh; box-shadow: none; }}
+}}
+
+.iphone-status-bar {{
+    height: 48px; display: flex; align-items: center; justify-content: space-between;
+    padding: 0 22px; font-size: 0.78rem; font-weight: 600; color: var(--text-0);
+    flex-shrink: 0; position: relative; z-index: 10; background: var(--bg-0);
+}}
+.dynamic-island {{
+    position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    width: 110px; height: 28px; background: #000; border-radius: 20px; z-index: 20;
+}}
+
+.mobile-screen-scroll {{
+    flex: 1; overflow-y: auto; padding: 10px 16px 84px 16px; scrollbar-width: none;
+}}
+.mobile-screen-scroll::-webkit-scrollbar {{ display: none; }}
+
+.mob-header {{
+    display: flex; justify-content: space-between; align-items: center;
+    margin-bottom: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--bg-3);
+    gap: 6px; min-height: 34px;
+}}
+.mob-brand {{
+    font-size: 0.85rem; font-weight: 800; color: var(--text-0);
+    display: flex; align-items: center; gap: 4px; white-space: nowrap; flex-shrink: 0;
+}}
+.mob-date-picker-wrap {{
+    display: inline-flex; align-items: center; background: var(--bg-2);
+    border: 1px solid var(--bg-3); border-radius: 999px; padding: 2px 6px;
+    gap: 2px; position: relative; white-space: nowrap; flex-shrink: 0;
+}}
+.mob-date-nav-btn {{
+    background: transparent; border: none; color: var(--text-2); font-size: 0.65rem;
+    cursor: pointer; padding: 2px 3px; border-radius: 4px; transition: color 0.15s ease;
+    line-height: 1;
+}}
+.mob-date-nav-btn:hover {{ color: var(--accent); }}
+.mob-date-display {{
+    display: inline-flex; align-items: center; gap: 3px; font-size: 0.72rem;
+    font-weight: 700; color: var(--text-0); cursor: pointer; position: relative;
+    user-select: none; white-space: nowrap;
+}}
+.mob-date-hidden-input {{
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    opacity: 0; cursor: pointer; pointer-events: auto;
+}}
+.mob-date-today-btn {{
+    background: var(--accent); color: hsl(220,18%,10%); border: none;
+    font-size: 0.6rem; font-weight: 800; padding: 1px 4px; border-radius: 4px;
+    cursor: pointer; white-space: nowrap; line-height: 1.2; margin-left: 2px;
+}}
+.mob-header-right {{
+    display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+}}
+
+.mob-hero-card {{
+    background: var(--bg-card); border: 1px solid var(--bg-3); border-radius: var(--radius-lg);
+    padding: 16px; margin-bottom: 12px;
+}}
+.mob-card-label {{
+    font-size: 0.72rem; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em;
+    margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center;
+}}
+.mob-hero-num {{
+    font-size: 2.1rem; font-weight: 800; letter-spacing: -0.03em; color: var(--accent);
+    line-height: 1.1; font-variant-numeric: tabular-nums;
+}}
+.mob-hero-sub {{ font-size: 0.75rem; color: var(--text-2); margin-top: 4px; }}
+
+.mob-savings-box {{
+    background: hsla(160,70%,50%,0.08); border: 1px solid hsla(160,70%,50%,0.25);
+    border-radius: var(--radius-md); padding: 12px; margin-top: 12px;
+}}
+.mob-savings-top {{
+    display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px;
+}}
+.mob-cost-actual {{ font-size: 1.1rem; font-weight: 700; color: var(--accent); }}
+.mob-cost-orig {{ font-size: 0.85rem; color: var(--text-2); text-decoration: line-through; }}
+.mob-save-pill {{
+    font-size: 0.82rem; font-weight: 700; color: var(--accent); display: flex; align-items: center; gap: 4px;
+}}
+
+.mob-2col-grid {{
+    display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 12px;
+}}
+.mob-sub-card {{
+    background: var(--bg-card); border: 1px solid var(--bg-3); border-radius: var(--radius-lg); padding: 12px 14px;
+}}
+.mob-sub-num {{
+    font-size: 1.35rem; font-weight: 800; color: var(--text-0); letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums; margin: 4px 0 2px 0;
+}}
+.mob-sub-footnote {{ font-size: 0.72rem; color: var(--text-2); }}
+
+.mob-ratio-bar {{
+    height: 8px; border-radius: 4px; background: var(--bg-3); display: flex; overflow: hidden; margin: 8px 0;
+}}
+.mob-bar-cached {{ background: var(--teal); }}
+.mob-bar-uncached {{ background: var(--blue); }}
+.mob-bar-output {{ background: var(--orange); }}
+.mob-bar-thinking {{ background: var(--purple); }}
+
+.mob-bottom-nav {{
+    position: absolute; bottom: 0; left: 0; right: 0; height: 62px;
+    background: hsla(220,18%,10%,0.92); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+    border-top: 1px solid var(--bg-3); display: flex; justify-content: space-around; align-items: center;
+    padding-bottom: 10px; z-index: 50;
+}}
+.mob-nav-item {{
+    background: transparent; border: none; display: flex; flex-direction: column; align-items: center;
+    gap: 3px; color: var(--text-2); font-size: 0.68rem; font-weight: 600; cursor: pointer;
+    padding: 6px 16px; border-radius: 12px; transition: all 0.2s ease;
+}}
+.iphone-home-indicator {{
+    position: absolute; bottom: 6px; left: 50%; transform: translateX(-50%);
+    width: 134px; height: 4px; background: hsla(220,10%,70%,0.4); border-radius: 2px;
+    z-index: 60; pointer-events: none;
+}}
 </style>
 </head>
 <body>
@@ -1029,8 +1240,22 @@ details > summary:hover {{ color: var(--accent); }}
         <div class="subtitle" id="top_subtitle">生成时间: {generated_at_str} &nbsp;·&nbsp; 覆盖 {len(conversations)} 个多代理会话 &nbsp;·&nbsp; {grand_all['turns']:,} 轮 LLM 调用 &nbsp;·&nbsp; 官方 Gemini 3.7 Flash 费率审计</div>
     </div>
     <div class="header-controls">
+        <div class="view-mode-switcher">
+            <button class="view-mode-btn active" id="btn_view_pc" onclick="setViewMode('pc')" title="切换到桌面全屏视图">🖥️ <span data-i18n="btn_view_pc">桌面端</span></button>
+            <button class="view-mode-btn" id="btn_view_mobile" onclick="setViewMode('mobile')" title="切换到手机端视图">📱 <span data-i18n="btn_view_mobile">手机端</span></button>
+        </div>
         <select class="select-account" id="account_filter" onchange="applyFilter(this.value)" title="选择账号或工作区">
             {account_options_html}
+        </select>
+        <select class="select-account" id="tz_select_global" onchange="setTimezone(this.value)" title="选择报告统计时区 (Timezone)">
+            <option value="auto">🌐 系统时区 (Local Auto)</option>
+            <option value="Asia/Shanghai">🇨🇳 北京时间 (CST UTC+8)</option>
+            <option value="UTC">🌐 国际标准时 (UTC+0)</option>
+            <option value="America/New_York">🇺🇸 美东时间 (EDT UTC-4)</option>
+            <option value="America/Los_Angeles">🇺🇸 美西时间 (PDT UTC-7)</option>
+            <option value="Asia/Tokyo">🇯🇵 东京时间 (JST UTC+9)</option>
+            <option value="Europe/London">🇬🇧 伦敦时间 (GMT/BST)</option>
+            <option value="Asia/Singapore">🇸🇬 新加坡时间 (SGT UTC+8)</option>
         </select>
         <button class="btn-toggle" id="btn_num_format" onclick="toggleNumFormat()">
             <span id="num_format_icon">🔣</span>
@@ -1044,185 +1269,472 @@ details > summary:hover {{ color: var(--accent); }}
     </div>
 </div>
 
-<div class="info-banner">
-    <span>💡</span>
-    <span data-i18n="banner_tps_notice"><strong>速率说明</strong>: Gemini 3.7 Flash 在 Google TPU v5e/v5p 集群上运行，长代码生成阶段通过<strong>推测解码 (Speculative Decoding / Medusa Draft)</strong> 单 Agent 瞬时物理吞吐可达 600~840+ tok/s，并非统计错误。</span>
-</div>
-
-<!-- ════════════════════════ ZONE A · 顶部核心驾驶舱 ════════════════════════ -->
-<div class="section-title"><span class="sec-tag">ZONE A</span> <span data-i18n="zone_a_title">🚀 核心驾驶舱 Executive Cockpit</span></div>
-<div id="container_kpi_strip"></div>
-<div id="container_summary_cards"></div>
-
-<!-- ════════════════════════ ZONE QUOTA · 配额周期与限额监控专区 ════════════════════════ -->
-<div class="section-title"><span class="sec-tag">QUOTA &amp; RATE LIMIT</span> <span data-i18n="zone_quota_title">⏳ 配额周期与速率限制监控 (5小时滑动配额 vs 周度限额)</span></div>
-<div id="container_quota_cards"></div>
-
-<div class="chart-box" style="margin-bottom:24px;">
-    <div class="chart-box-hdr">
-        <span class="chart-box-title" data-i18n="chart_5h_trend_title">📊 5小时时序切片周期消耗走势 (5-Hour Cycle Chronological Stacked Trend)</span>
-        <span class="card-tag">5-Hour Buckets</span>
+<!-- ════════════════════════ VIEW 1: DESKTOP CONTAINER ════════════════════════ -->
+<div id="view_desktop_container" class="view-container">
+    <div class="info-banner">
+        <span>💡</span>
+        <span data-i18n="banner_tps_notice"><strong>速率说明</strong>: Gemini 3.7 Flash 在 Google TPU v5e/v5p 集群上运行，长代码生成阶段通过<strong>推测解码 (Speculative Decoding / Medusa Draft)</strong> 单 Agent 瞬时物理吞吐可达 600~840+ tok/s，并非统计错误。</span>
     </div>
-    <div class="chart-container-bar"><canvas id="bar_quota_5h_trend"></canvas></div>
-</div>
 
-<!-- ════════════════════════ ZONE B · 吞吐速率与多视角分析 ════════════════════════ -->
-<div class="section-title"><span class="sec-tag">THROUGHPUT</span> <span data-i18n="tps_qpm_title">⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput &amp; Concurrency</span></div>
-<div id="container_throughput_strip"></div>
+    <!-- ZONE A · 顶部核心驾驶舱 -->
+    <div class="section-title"><span class="sec-tag">ZONE A</span> <span data-i18n="zone_a_title">🚀 核心驾驶舱 Executive Cockpit</span></div>
+    <div id="container_kpi_strip"></div>
+    <div id="container_summary_cards"></div>
 
-<div class="barchart-grid">
-    <div class="chart-box">
+    <!-- ZONE QUOTA · 配额周期与限额监控专区 -->
+    <div class="section-title"><span class="sec-tag">QUOTA &amp; RATE LIMIT</span> <span data-i18n="zone_quota_title">⏳ 配额周期与速率限制监控 (5小时滑动配额 vs 周度限额)</span></div>
+    <div id="container_quota_cards"></div>
+
+    <div class="chart-box" style="margin-bottom:24px;">
         <div class="chart-box-hdr">
-            <span class="chart-box-title" data-i18n="chart_qpm_title">⏱️ 请求频次并发走势 (集群总 QPM vs 单Agent平均)</span>
-            <span class="card-tag">Dual-Line QPM</span>
+            <span class="chart-box-title" data-i18n="chart_5h_trend_title">📊 5小时时序切片周期消耗走势 (5-Hour Cycle Chronological Stacked Trend)</span>
+            <span class="card-tag">5-Hour Buckets</span>
         </div>
-        <div class="chart-container-bar"><canvas id="chart_qpm"></canvas></div>
+        <div class="chart-container-bar"><canvas id="bar_quota_5h_trend"></canvas></div>
     </div>
-    <div class="chart-box">
+
+    <!-- ZONE B · 吞吐速率与多视角分析 -->
+    <div class="section-title"><span class="sec-tag">THROUGHPUT</span> <span data-i18n="tps_qpm_title">⚡ 速率与并发吞吐分析 (集群全量 vs 单Agent平均) Throughput &amp; Concurrency</span></div>
+    <div id="container_throughput_strip"></div>
+
+    <div class="barchart-grid">
+        <div class="chart-box">
+            <div class="chart-box-hdr">
+                <span class="chart-box-title" data-i18n="chart_qpm_title">⏱️ 请求频次并发走势 (集群总 QPM vs 单Agent平均)</span>
+                <span class="card-tag">Dual-Line QPM</span>
+            </div>
+            <div class="chart-container-bar"><canvas id="chart_qpm"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr">
+                <span class="chart-box-title" data-i18n="chart_tps_title">⚡ Token 生成吞吐速率 (集群总吞吐 vs 单Agent平均)</span>
+                <span class="card-tag">Dual-Line TPS</span>
+            </div>
+            <div class="chart-container-bar"><canvas id="chart_tps"></canvas></div>
+        </div>
+    </div>
+
+    <div class="donut-grid">
+        <div class="chart-box">
+            <div class="chart-box-hdr">
+                <span class="chart-box-title" data-i18n="donut_all_title">🍩 全量 Token 构成分布 (Prompt vs Output)</span>
+                <span class="card-tag" id="tag_cache_rate">Cache Hit Rate</span>
+            </div>
+            <div class="chart-container-donut"><canvas id="donut_all"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr">
+                <span class="chart-box-title" data-i18n="donut_out_title">🧠 模型输出构成拆分 (Thinking vs Response)</span>
+                <span class="card-tag" id="tag_thinking_ratio">Thinking Ratio</span>
+            </div>
+            <div class="chart-container-donut"><canvas id="donut_out"></canvas></div>
+        </div>
+    </div>
+
+    <div class="section-title"><span class="sec-tag">ZONE B</span> <span data-i18n="zone_b_title">📊 多视角趋势与分布分析 Multi-Perspective Analytics</span></div>
+
+    <div class="barchart-grid">
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_month_tok">📅 本月 Token 消耗趋势</span><span class="card-tag">Token Usage</span></div>
+            <div class="chart-container-bar"><canvas id="bar_month_tok"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_month_cst">📅 本月 成本支出趋势</span><span class="card-tag">Cost (USD)</span></div>
+            <div class="chart-container-bar"><canvas id="bar_month_cst"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_week_tok">📆 本周 Token 消耗趋势</span><span class="card-tag">Token Usage</span></div>
+            <div class="chart-container-bar"><canvas id="bar_week_tok"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_week_cst">📆 本周 成本支出趋势</span><span class="card-tag">Cost (USD)</span></div>
+            <div class="chart-container-bar"><canvas id="bar_week_cst"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_today_tok">🕐 今日 每小时 Token 消耗</span><span class="card-tag">Token Usage</span></div>
+            <div class="chart-container-bar"><canvas id="bar_today_tok"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_today_cst">🕐 今日 每小时 成本支出</span><span class="card-tag">Cost (USD)</span></div>
+            <div class="chart-container-bar"><canvas id="bar_today_cst"></canvas></div>
+        </div>
+    </div>
+
+    <div class="heatmap-container">
+        <div class="chart-box-hdr" style="margin-bottom:12px;">
+            <span class="chart-box-title" data-i18n="heatmap_title">🗓️ 7天 × 24小时 方格热力图</span>
+            <span style="font-size:0.75rem;color:var(--text-2);" data-i18n="heatmap_desc">单元格按总 Token 强度对数着色 · 行列双向汇总 Tokens &amp; Cost</span>
+        </div>
+        <div id="container_heatmap"></div>
+    </div>
+
+    <div class="donut-grid">
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_roles_title">👥 Agent 角色分类消耗对比 (Agent Roles)</span><span class="card-tag">Roles Breakdown</span></div>
+            <div class="chart-container-bar"><canvas id="bar_roles"></canvas></div>
+        </div>
+        <div class="chart-box">
+            <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_trend_title">📈 缓存效率与时段吞吐走势 (Cache Hit % vs Tokens)</span><span class="card-tag">Dual-Axis Trend</span></div>
+            <div class="chart-container-line"><canvas id="line_trend"></canvas></div>
+        </div>
+    </div>
+
+    <!-- ZONE C · 多维透视与明细表格 -->
+    <div class="section-title"><span class="sec-tag">ZONE C</span> <span data-i18n="zone_c_title">📋 多维透视、对比与明细 Pivot Tables &amp; Comparisons</span></div>
+
+    <div class="table-container">
+        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_period_title">🔄 时段环比对比表 (Period Comparison)</span><span class="card-tag">Growth Matrix</span></div>
+        <div id="container_tbl_period"></div>
+    </div>
+
+    <div class="table-container">
+        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_model_title">🤖 按模型细分统计 (Model Breakdown)</span><span class="card-tag">LLM Models</span></div>
+        <div id="container_tbl_model"></div>
+    </div>
+
+    <div class="table-container">
+        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_roles_title">🎭 Agent 角色透视表 (Agent Role Pivot)</span><span class="card-tag">Multi-Agent Cost Matrix</span></div>
+        <div id="container_tbl_roles"></div>
+    </div>
+
+    <div class="table-container">
+        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_top_convs_title">🏆 Top 20 会话消耗排行 (Top 20 Conversations)</span><span class="card-tag">Ranked by Tokens</span></div>
+        <div id="container_tbl_top_convs"></div>
+    </div>
+
+    <div class="table-container">
+        <details>
+            <summary id="summary_hourly_title" data-i18n="details_hourly_summary">⏱️ 点击展开最近 7 天逐小时完整明细表</summary>
+            <div style="margin-top:12px;" id="container_tbl_hourly"></div>
+        </details>
+    </div>
+
+    <!-- ZONE C6 · 统计方法与存储说明 -->
+    <div class="methodology-box">
         <div class="chart-box-hdr">
-            <span class="chart-box-title" data-i18n="chart_tps_title">⚡ Token 生成吞吐速率 (集群总吞吐 vs 单Agent平均)</span>
-            <span class="card-tag">Dual-Line TPS</span>
+            <span class="chart-box-title" data-i18n="method_title">📖 数据存储位置与统计方法 (Data Storage &amp; Methodology)</span>
+            <span class="card-tag">System Governance</span>
         </div>
-        <div class="chart-container-bar"><canvas id="chart_tps"></canvas></div>
-    </div>
-</div>
-
-<div class="donut-grid">
-    <div class="chart-box">
-        <div class="chart-box-hdr">
-            <span class="chart-box-title" data-i18n="donut_all_title">🍩 全量 Token 构成分布 (Prompt vs Output)</span>
-            <span class="card-tag" id="tag_cache_rate">Cache Hit Rate</span>
+        <div class="methodology-grid">
+            <div class="method-card">
+                <h4 data-i18n="m_sec1_title">1. 数据源物理存储位置</h4>
+                <ul>
+                    <li><strong data-i18n="m_sec1_t1">会话与 Token 遥测</strong>: <code>~/.gemini/antigravity-cli/conversations/&lt;id&gt;.db</code> (SQLite 3)。</li>
+                    <li><strong data-i18n="m_sec1_t2">Token 核心表</strong>: <code>steps</code> 表中的 <code>metadata</code> 二进制列（Protobuf 编码）。</li>
+                    <li><strong data-i18n="m_sec1_t3">Agent 身份与工作区</strong>: <code>trajectory_metadata_blob</code> 表中的 <code>data</code> 列（Protobuf 编码）。</li>
+                    <li><strong data-i18n="m_sec1_t4">文本轨迹日志</strong>: <code>~/.gemini/antigravity-cli/brain/&lt;id&gt;/.system_generated/logs/transcript.jsonl</code>。</li>
+                </ul>
+            </div>
+            <div class="method-card">
+                <h4 data-i18n="m_sec2_title">2. Protobuf 字段解析规则</h4>
+                <ul>
+                    <li><code>metadata.Field 1.1 / 8.1</code>: Unix Epoch 时间戳（秒 + 纳秒，用于计算耗时与 TPS/QPM）。</li>
+                    <li><code>metadata.Field 9 (UsageMetadata)</code>:
+                        <ul>
+                            <li><code>Field 1</code>: Model ID (<code>1298</code> = Flash High, <code>1050</code> = Summary, <code>1299</code> = Pro)</li>
+                            <li><code>Field 2</code>: <strong>Uncached Prompt Tokens</strong> (未缓存输入)</li>
+                            <li><code>Field 5</code>: <strong>Cached Prompt Tokens</strong> (命中缓存输入)</li>
+                            <li><code>Field 3</code>: <strong>Total Output Tokens</strong> (总输出)</li>
+                            <li><code>Field 9</code>: <strong>Thinking Tokens</strong> (思维链消耗)</li>
+                            <li><code>Field 10</code>: <strong>Response Tokens</strong> (回复输出)</li>
+                        </ul>
+                    </li>
+                </ul>
+            </div>
+            <div class="method-card">
+                <h4 data-i18n="m_sec3_title">3. 计费模型、配额周期与速率定义</h4>
+                <ul>
+                    <li><strong>Gemini 3.7 Flash 定价</strong>: Uncached <code>$0.075/1M</code>, Cached <code>$0.01875/1M</code> (75% Off), Output <code>$0.30/1M</code>。</li>
+                    <li><strong>5小时配额周期</strong>: 采用滑动 5 小时窗口 $[T_{{now}}-5h, T_{{now}}]$ 实时统计，并自动检索历史最高 5 小时峰值。</li>
+                    <li><strong>周限额周期</strong>: 分别统计本自然周（周一 00:00 至今）与过去 168 小时滑动 7 天周期。</li>
+                    <li><strong>TPS (Tokens/Sec)</strong>: 单轮调用输出 Token / 真实耗时 <code>OutputTokens / Duration</code>（Gemini 3.7 Flash 投机采样极限速率可达 600~840+ tok/s）。</li>
+                    <li><strong>QPM (Queries/Min)</strong>: 每分钟内并发发起的 LLM 交互请求总数（支持集群总计与单 Agent 平均）。</li>
+                </ul>
+            </div>
         </div>
-        <div class="chart-container-donut"><canvas id="donut_all"></canvas></div>
     </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr">
-            <span class="chart-box-title" data-i18n="donut_out_title">🧠 模型输出构成拆分 (Thinking vs Response)</span>
-            <span class="card-tag" id="tag_thinking_ratio">Thinking Ratio</span>
+</div>
+
+<!-- ════════════════════════ VIEW 2: MOBILE IPHONE SIMULATOR CONTAINER ════════════════════════ -->
+<div id="view_mobile_container" class="view-container" style="display:none;">
+    <div class="mobile-simulator-wrapper">
+        <!-- 位于 iPhone 顶部的外置工具栏 (返回今日 + 1x/2x/3x PNG 长图导出) -->
+        <div class="mob-top-toolbar">
+            <div class="mob-toolbar-group">
+                <span class="mob-toolbar-label">📸 导出长图:</span>
+                <div class="export-btn-group">
+                    <button class="btn-export" onclick="exportMobilePng(1)" title="导出 1x 标清长图">1x</button>
+                    <button class="btn-export active" onclick="exportMobilePng(2)" title="导出 2x 高清长图">2x</button>
+                    <button class="btn-export" onclick="exportMobilePng(3)" title="导出 3x 超清长图">3x</button>
+                </div>
+            </div>
+            <button class="mob-ext-today-btn" id="mob_ext_today_btn" onclick="resetReportDateToToday()" title="回到今天" style="display:none;">
+                ↺ 返回今日
+            </button>
         </div>
-        <div class="chart-container-donut"><canvas id="donut_out"></canvas></div>
-    </div>
-</div>
 
-<div class="section-title"><span class="sec-tag">ZONE B</span> <span data-i18n="zone_b_title">📊 多视角趋势与分布分析 Multi-Perspective Analytics</span></div>
+        <div class="iphone-frame">
+            <div class="dynamic-island"></div>
+            <div class="iphone-status-bar">
+                <span id="mob_clock">9:41</span>
+                <span style="display:flex;align-items:center;gap:6px;">
+                    <span style="font-size:0.7rem;">5G</span>
+                    <span>🔋 100%</span>
+                </span>
+            </div>
 
-<div class="barchart-grid">
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_month_tok">📅 本月 Token 消耗趋势</span><span class="card-tag">Token Usage</span></div>
-        <div class="chart-container-bar"><canvas id="bar_month_tok"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_month_cst">📅 本月 成本支出趋势</span><span class="card-tag">Cost (USD)</span></div>
-        <div class="chart-container-bar"><canvas id="bar_month_cst"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_week_tok">📆 本周 Token 消耗趋势</span><span class="card-tag">Token Usage</span></div>
-        <div class="chart-container-bar"><canvas id="bar_week_tok"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_week_cst">📆 本周 成本支出趋势</span><span class="card-tag">Cost (USD)</span></div>
-        <div class="chart-container-bar"><canvas id="bar_week_cst"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_today_tok">🕐 今日 每小时 Token 消耗</span><span class="card-tag">Token Usage</span></div>
-        <div class="chart-container-bar"><canvas id="bar_today_tok"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_today_cst">🕐 今日 每小时 成本支出</span><span class="card-tag">Cost (USD)</span></div>
-        <div class="chart-container-bar"><canvas id="bar_today_cst"></canvas></div>
-    </div>
-</div>
+            <div class="mobile-screen-scroll" id="mob_scroll_area">
+                <!-- Mobile Top Header (Fixed Compact Layout) -->
+                <div class="mob-header">
+                    <div class="mob-brand">
+                        <span>⚡</span> <span>AGY</span>
+                    </div>
 
-<div class="heatmap-container">
-    <div class="chart-box-hdr" style="margin-bottom:12px;">
-        <span class="chart-box-title" data-i18n="heatmap_title">🗓️ 7天 × 24小时 方格热力图</span>
-        <span style="font-size:0.75rem;color:var(--text-2);" data-i18n="heatmap_desc">单元格按总 Token 强度对数着色 · 行列双向汇总 Tokens &amp; Cost</span>
-    </div>
-    <div id="container_heatmap"></div>
-</div>
+                    <!-- 日期选择与切换组件 (纯净单行，无误导今日按钮) -->
+                    <div class="mob-date-picker-wrap">
+                        <button class="mob-date-nav-btn" id="mob_date_prev_btn" onclick="changeReportDate(-1)" title="前一天">◀</button>
+                        <div class="mob-date-display">
+                            <span>📅</span>
+                            <span id="mob_date_display_text">2026-08-17</span>
+                            <input type="date" id="mob_date_input" class="mob-date-hidden-input" onchange="onDateSelected(this.value)">
+                        </div>
+                        <button class="mob-date-nav-btn" id="mob_date_next_btn" onclick="changeReportDate(1)" title="后一天">▶</button>
+                    </div>
 
-<div class="donut-grid">
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_roles_title">👥 Agent 角色分类消耗对比 (Agent Roles)</span><span class="card-tag">Roles Breakdown</span></div>
-        <div class="chart-container-bar"><canvas id="bar_roles"></canvas></div>
-    </div>
-    <div class="chart-box">
-        <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="chart_trend_title">📈 缓存效率与时段吞吐走势 (Cache Hit % vs Tokens)</span><span class="card-tag">Dual-Axis Trend</span></div>
-        <div class="chart-container-line"><canvas id="line_trend"></canvas></div>
-    </div>
-</div>
+                    <div class="mob-header-right">
+                        <div class="badge-live" id="mob_live_badge" style="padding:2px 6px;font-size:0.62rem;">LIVE</div>
+                    </div>
+                </div>
 
-<!-- ════════════════════════ ZONE C · 多维透视与明细表格 ════════════════════════ -->
-<div class="section-title"><span class="sec-tag">ZONE C</span> <span data-i18n="zone_c_title">📋 多维透视、对比与明细 Pivot Tables &amp; Comparisons</span></div>
+                <!-- ── TAB 1: TODAY'S PULSE (Daily Report) ── -->
+                <div id="mob_tab_today" class="mob-tab-content">
+                    <!-- Hero Card: Volume (日期动态消耗总量) -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span id="mob_today_card_title" style="font-weight:700;">今日消耗总量</span>
+                            <span style="font-size:0.68rem;color:var(--accent);">Gemini 3.7 Flash</span>
+                        </div>
+                        
+                        <!-- 大字与环比昨日红涨绿跌 -->
+                        <div style="display:flex;align-items:baseline;justify-content:space-between;margin:2px 0 6px 0;">
+                            <div class="mob-hero-num" id="mob_today_total" data-raw-tok="0">0</div>
+                            <div id="mob_today_dod_pill" style="font-size:0.75rem;font-weight:700;padding:2px 8px;border-radius:10px;background:var(--bg-1);border:1px solid var(--bg-3);">--</div>
+                        </div>
 
-<div class="table-container">
-    <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_period_title">🔄 时段环比对比表 (Period Comparison)</span><span class="card-tag">Growth Matrix</span></div>
-    <div id="container_tbl_period"></div>
-</div>
+                        <!-- 下标展示 Cost -->
+                        <div style="display:flex;align-items:center;justify-content:space-between;margin-top:4px;padding-top:6px;border-top:1px dashed var(--bg-3);font-size:0.8rem;">
+                            <span style="color:var(--text-2);"><span id="mob_today_cost_lbl">今日实际成本</span>: <strong id="mob_today_cost" style="color:var(--accent);font-weight:700;">$0.0000</strong></span>
+                            <span id="mob_today_savings_pill" class="mob-save-pill" style="font-size:0.75rem;">▼ -$0.0000 (0%)</span>
+                        </div>
 
-<div class="table-container">
-    <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_model_title">🤖 按模型细分统计 (Model Breakdown)</span><span class="card-tag">LLM Models</span></div>
-    <div id="container_tbl_model"></div>
-</div>
+                        <!-- 两排统计指标 -->
+                        <div style="background:var(--bg-1);border:1px solid var(--bg-3);border-radius:var(--radius-md);padding:8px 10px;margin-top:10px;">
+                            <!-- 第一排：N请求 / 输入 / 输出 -->
+                            <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.78rem;padding-bottom:6px;border-bottom:1px dashed var(--bg-3);">
+                                <div>
+                                    <strong id="mob_today_reqs" style="color:var(--text-0);font-size:0.9rem;">0</strong> <span style="color:var(--text-2);" data-i18n="mob_turns_req_lbl">请求</span>
+                                </div>
+                                <div style="color:var(--text-2);opacity:0.3;">|</div>
+                                <div>
+                                    <span style="color:var(--blue);font-weight:600;"><span data-i18n="mob_prompt_lbl">输入</span> <strong id="mob_today_in_tok">0</strong></span>
+                                </div>
+                                <div style="color:var(--text-2);opacity:0.3;">|</div>
+                                <div>
+                                    <span style="color:var(--orange);font-weight:600;"><span data-i18n="mob_output_lbl">输出</span> <strong id="mob_today_out_tok">0</strong></span>
+                                </div>
+                            </div>
+                            <!-- 第二排：N个AGENTS / M TPM avg. / H QPM avg. (字体微缩 -2px) -->
+                            <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.64rem;padding-top:5px;color:var(--text-2);font-variant-numeric:tabular-nums;">
+                                <div>
+                                    <strong id="mob_today_agents_count" style="color:var(--purple);font-size:0.72rem;">0</strong> <span style="font-size:0.62rem;opacity:0.85;">AGENTS</span>
+                                </div>
+                                <div style="color:var(--text-2);opacity:0.25;">|</div>
+                                <div>
+                                    <strong id="mob_today_tpm_avg" style="color:var(--teal);font-size:0.72rem;">0</strong> <span style="font-size:0.62rem;opacity:0.85;">TPM avg.</span>
+                                </div>
+                                <div style="color:var(--text-2);opacity:0.25;">|</div>
+                                <div>
+                                    <strong id="mob_today_qpm_avg" style="color:var(--accent);font-size:0.72rem;">0</strong> <span style="font-size:0.62rem;opacity:0.85;">QPM avg.</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
 
-<div class="table-container">
-    <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_roles_title">🎭 Agent 角色透视表 (Agent Role Pivot)</span><span class="card-tag">Multi-Agent Cost Matrix</span></div>
-    <div id="container_tbl_roles"></div>
-</div>
+                    <!-- Cache Hit Rate Card (缓存命中率) -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_cache_hit_title">缓存命中率</span>
+                            <span style="font-size:0.68rem;color:var(--teal);">Context Caching</span>
+                        </div>
+                        <div style="display:flex;align-items:baseline;justify-content:space-between;margin:4px 0 10px 0;">
+                            <div class="mob-hero-num text-teal" id="mob_today_cache_rate">0.0%</div>
+                            <div style="font-size:0.75rem;color:var(--text-2);"><span data-i18n="mob_cache_save_desc">上下文缓存节省 75%</span></div>
+                        </div>
 
-<div class="table-container">
-    <div class="chart-box-hdr"><span class="chart-box-title" data-i18n="tbl_top_convs_title">🏆 Top 20 会话消耗排行 (Top 20 Conversations)</span><span class="card-tag">Ranked by Tokens</span></div>
-    <div id="container_tbl_top_convs"></div>
-</div>
+                        <!-- 下方显示 缓存读取、缓存创建(如果有)、未命中 -->
+                        <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;background:var(--bg-1);border:1px solid var(--bg-3);border-radius:var(--radius-md);padding:8px 10px;text-align:center;">
+                            <div>
+                                <div style="font-size:0.68rem;color:var(--teal);margin-bottom:2px;" data-i18n="mob_cache_read_lbl">缓存读取</div>
+                                <div style="font-size:0.85rem;font-weight:700;color:var(--text-0);" id="mob_cache_read">0</div>
+                            </div>
+                            <div style="border-left:1px solid var(--bg-3);border-right:1px solid var(--bg-3);">
+                                <div style="font-size:0.68rem;color:var(--purple);margin-bottom:2px;" data-i18n="mob_cache_create_lbl">缓存创建</div>
+                                <div style="font-size:0.85rem;font-weight:700;color:var(--text-2);" id="mob_cache_create">0</div>
+                            </div>
+                            <div>
+                                <div style="font-size:0.68rem;color:var(--blue);margin-bottom:2px;" data-i18n="mob_cache_miss_lbl">未命中</div>
+                                <div style="font-size:0.85rem;font-weight:700;color:var(--text-0);" id="mob_cache_miss">0</div>
+                            </div>
+                        </div>
+                    </div>
 
-<div class="table-container">
-    <details>
-        <summary id="summary_hourly_title" data-i18n="details_hourly_summary">⏱️ 点击展开最近 7 天逐小时完整明细表</summary>
-        <div style="margin-top:12px;" id="container_tbl_hourly"></div>
-    </details>
-</div>
+                    <!-- 3. Top 3 Workspaces Card (今日活跃工作目录 Top 3) -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_top_workspaces_title">今日活跃工作目录 Top 3</span>
+                            <span class="card-tag" style="background:hsla(210,85%,62%,0.2);color:var(--blue);">Workspaces</span>
+                        </div>
+                        <div id="mob_top_workspaces_container" style="margin-top:8px;"></div>
+                    </div>
 
-<!-- ════════════════════════ ZONE C6 · 统计方法与存储说明 ════════════════════════ -->
-<div class="methodology-box">
-    <div class="chart-box-hdr">
-        <span class="chart-box-title" data-i18n="method_title">📖 数据存储位置与统计方法 (Data Storage &amp; Methodology)</span>
-        <span class="card-tag">System Governance</span>
-    </div>
-    <div class="methodology-grid">
-        <div class="method-card">
-            <h4 data-i18n="m_sec1_title">1. 数据源物理存储位置</h4>
-            <ul>
-                <li><strong data-i18n="m_sec1_t1">会话与 Token 遥测</strong>: <code>~/.gemini/antigravity-cli/conversations/&lt;id&gt;.db</code> (SQLite 3)。</li>
-                <li><strong data-i18n="m_sec1_t2">Token 核心表</strong>: <code>steps</code> 表中的 <code>metadata</code> 二进制列（Protobuf 编码）。</li>
-                <li><strong data-i18n="m_sec1_t3">Agent 身份与工作区</strong>: <code>trajectory_metadata_blob</code> 表中的 <code>data</code> 列（Protobuf 编码）。</li>
-                <li><strong data-i18n="m_sec1_t4">文本轨迹日志</strong>: <code>~/.gemini/antigravity-cli/brain/&lt;id&gt;/.system_generated/logs/transcript.jsonl</code>。</li>
-            </ul>
-        </div>
-        <div class="method-card">
-            <h4 data-i18n="m_sec2_title">2. Protobuf 字段解析规则</h4>
-            <ul>
-                <li><code>metadata.Field 1.1 / 8.1</code>: Unix Epoch 时间戳（秒 + 纳秒，用于计算耗时与 TPS/QPM）。</li>
-                <li><code>metadata.Field 9 (UsageMetadata)</code>:
-                    <ul>
-                        <li><code>Field 1</code>: Model ID (<code>1298</code> = Flash High, <code>1050</code> = Summary, <code>1299</code> = Pro)</li>
-                        <li><code>Field 2</code>: <strong>Uncached Prompt Tokens</strong> (未缓存输入)</li>
-                        <li><code>Field 5</code>: <strong>Cached Prompt Tokens</strong> (命中缓存输入)</li>
-                        <li><code>Field 3</code>: <strong>Total Output Tokens</strong> (总输出)</li>
-                        <li><code>Field 9</code>: <strong>Thinking Tokens</strong> (思维链消耗)</li>
-                        <li><code>Field 10</code>: <strong>Response Tokens</strong> (回复输出)</li>
-                    </ul>
-                </li>
-            </ul>
-        </div>
-        <div class="method-card">
-            <h4 data-i18n="m_sec3_title">3. 计费模型、配额周期与速率定义</h4>
-            <ul>
-                <li><strong>Gemini 3.7 Flash 定价</strong>: Uncached <code>$0.075/1M</code>, Cached <code>$0.01875/1M</code> (75% Off), Output <code>$0.30/1M</code>。</li>
-                <li><strong>5小时配额周期</strong>: 采用滑动 5 小时窗口 $[T_{{now}}-5h, T_{{now}}]$ 实时统计，并自动检索历史最高 5 小时峰值。</li>
-                <li><strong>周限额周期</strong>: 分别统计本自然周（周一 00:00 至今）与过去 168 小时滑动 7 天周期。</li>
-                <li><strong>TPS (Tokens/Sec)</strong>: 单轮调用输出 Token / 真实耗时 <code>OutputTokens / Duration</code>（Gemini 3.7 Flash 投机采样极限速率可达 600~840+ tok/s）。</li>
-                <li><strong>QPM (Queries/Min)</strong>: 每分钟内并发发起的 LLM 交互请求总数（支持集群总计与单 Agent 平均）。</li>
-            </ul>
+                    <!-- 4. Today's 24h Rhythm Single-Row Heatmap (今日 24小时活跃时钟 - 网格单行热力图 table) -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_24h_rhythm_title">今日 24小时活跃时钟</span>
+                            <span id="mob_24h_peak_badge" style="font-size:0.68rem;color:var(--accent);font-weight:600;">峰值 --:00</span>
+                        </div>
+                        <div id="mob_today_heatmap_container" style="margin-top:10px;"></div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.68rem;color:var(--text-2);margin-top:6px;padding:0 2px;">
+                            <span>00:00</span>
+                            <span>06:00</span>
+                            <span>12:00</span>
+                            <span>18:00</span>
+                            <span>23:00</span>
+                        </div>
+                    </div>
+
+                    <!-- 5. Today's Model Treemap (今日模型分布 Treemap) -->
+                    <div class="mob-hero-card" style="margin-bottom:0;">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_model_treemap_title">今日模型分布占比 (Treemap)</span>
+                            <span class="card-tag" style="background:hsla(270,75%,68%,0.2);color:var(--purple);">Models</span>
+                        </div>
+                        <!-- Treemap 容器 (无模型文字，仅纯粹色块或极简百分比) -->
+                        <div id="mob_model_treemap_container" style="height:80px;width:100%;margin-top:10px;display:flex;gap:4px;border-radius:var(--radius-md);overflow:hidden;background:var(--bg-1);padding:4px;border:1px solid var(--bg-3);"></div>
+                        <!-- 独立的图例说明 -->
+                        <div id="mob_model_treemap_legend" style="margin-top:10px;display:flex;flex-direction:column;gap:6px;"></div>
+                    </div>
+                </div>
+
+                <!-- ── TAB 2: LOAD PULSE & CONCURRENCY ── -->
+                <div id="mob_tab_load" class="mob-tab-content" style="display:none;">
+                    <!-- Active 5h Load Card -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_5h_load_title">当前 5小时滑动负载</span>
+                            <span class="card-tag" style="background:hsla(32,95%,60%,0.2);color:var(--orange);">Active 5-Hour</span>
+                        </div>
+                        <div class="mob-hero-num text-orange" id="mob_5h_tok">0</div>
+                        <div class="mob-hero-sub"><span data-i18n="est_cost_lbl">估算成本</span> <strong id="mob_5h_cost" style="color:var(--text-0);">$0.0000</strong> · <span id="mob_5h_turns">0</span> <span data-i18n="turn_unit">轮</span></div>
+
+                        <div style="background:var(--bg-1);border:1px solid var(--bg-3);border-radius:var(--radius-md);padding:10px;margin-top:10px;">
+                            <div style="display:flex;justify-content:space-between;font-size:0.72rem;margin-bottom:4px;">
+                                <span style="color:var(--text-2);" data-i18n="mob_hist_peak_bench">历史单次 5h 峰值参考</span>
+                                <strong id="mob_5h_peak_val" style="color:var(--text-1);">0 Tokens</strong>
+                            </div>
+                            <div style="font-size:0.72rem;color:var(--text-2);display:flex;justify-content:space-between;">
+                                <span><span data-i18n="mob_load_intensity">当前负载强度</span>: <strong id="mob_5h_peak_pct" style="color:var(--accent);">0%</strong></span>
+                                <span id="mob_5h_peak_time" style="color:var(--text-2);font-size:0.68rem;">08/14 14:00~19:00</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Concurrency & Speed -->
+                    <div class="mob-2col-grid">
+                        <div class="mob-sub-card">
+                            <div class="mob-card-label" data-i18n="concurrent_agents_lbl">最高并发 Agent</div>
+                            <div class="mob-sub-num text-teal" id="mob_peak_agents">1 🤖</div>
+                            <div class="mob-sub-footnote" data-i18n="concurrent_agents_sub">多代理并行协同</div>
+                        </div>
+                        <div class="mob-sub-card">
+                            <div class="mob-card-label" data-i18n="tps_peak_lbl">峰值爆发生成速度</div>
+                            <div class="mob-sub-num text-orange" id="mob_peak_tps">0 <span style="font-size:0.5em;font-weight:400;">tok/s</span></div>
+                            <div class="mob-sub-footnote">TPU Speculative Decoding</div>
+                        </div>
+                    </div>
+
+                    <!-- Roles Share -->
+                    <div class="mob-hero-card" style="margin-bottom:0;">
+                        <div class="mob-card-label" data-i18n="mob_role_share_title">今日代理角色协作占比</div>
+                        <div id="mob_role_share_container" style="margin-top:6px;"></div>
+                    </div>
+                </div>
+
+                <!-- ── TAB 3: TRENDS & REASONING STRUCTURE ── -->
+                <div id="mob_tab_trend" class="mob-tab-content" style="display:none;">
+                    <!-- Weekly Velocity -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_week_velocity_title">本自然周宏观推进</span>
+                            <span class="card-tag" style="background:hsla(270,75%,68%,0.2);color:var(--purple);">This Week</span>
+                        </div>
+                        <div class="mob-hero-num text-purple" id="mob_week_total">0</div>
+                        <div class="mob-hero-sub"><span data-i18n="est_cost_lbl">估算成本</span> <strong id="mob_week_cost" style="color:var(--accent);">$0.0000</strong> · 7d: <span id="mob_7d_total">0</span></div>
+
+                        <div style="display:flex;justify-content:space-between;font-size:0.75rem;margin-top:10px;padding-top:8px;border-top:1px solid var(--bg-3);">
+                            <span style="color:var(--text-2);" data-i18n="mob_wow_growth">周环比增长 (vs 上周)</span>
+                            <strong id="mob_wow_val" style="color:var(--accent);">+0.0%</strong>
+                        </div>
+                    </div>
+
+                    <!-- 7-Day Bar Chart -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label" data-i18n="mob_7d_trend_title">7天每日推进流 (Daily Trend)</div>
+                        <div style="height:130px;position:relative;margin-top:8px;">
+                            <canvas id="mob_chart_week_days"></canvas>
+                        </div>
+                    </div>
+
+                    <!-- Thinking vs Response Breakdown -->
+                    <div class="mob-hero-card">
+                        <div class="mob-card-label">
+                            <span data-i18n="mob_thinking_ratio_title">输出构成: 思维链 vs 响应代码</span>
+                            <span id="mob_think_multiplier" style="font-weight:700;color:var(--purple);">0.0x 思考深度</span>
+                        </div>
+                        <div class="mob-ratio-bar" style="height:10px;">
+                            <div id="mob_bar_think" class="mob-bar-thinking" style="width:65%;"></div>
+                            <div id="mob_bar_resp" class="mob-bar-output" style="width:35%;"></div>
+                        </div>
+                        <div style="display:flex;justify-content:space-between;font-size:0.75rem;">
+                            <span style="color:var(--purple);"><strong id="mob_think_tot">0</strong> <span data-i18n="thinking_cot">思维链思考</span> (<span id="mob_think_pct">0%</span>)</span>
+                            <span style="color:var(--orange);"><strong id="mob_resp_tot">0</strong> <span data-i18n="resp_content">响应代码</span></span>
+                        </div>
+                    </div>
+
+                    <!-- Model Fleet Allocation -->
+                    <div class="mob-hero-card" style="margin-bottom:0;">
+                        <div class="mob-card-label" data-i18n="mob_models_title">模型舰队分配 (Model Allocation)</div>
+                        <div id="mob_models_container" style="margin-top:6px;"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Mobile Bottom Nav -->
+            <div class="mob-bottom-nav">
+                <button class="mob-nav-item active" id="mob_nav_today" onclick="setMobileTab('today')">
+                    <span class="mob-nav-icon">⚡</span>
+                    <span data-i18n="mob_nav_today_lbl">今日脉搏</span>
+                </button>
+                <button class="mob-nav-item" id="mob_nav_load" onclick="setMobileTab('load')">
+                    <span class="mob-nav-icon">⏱️</span>
+                    <span data-i18n="mob_nav_load_lbl">负载时律</span>
+                </button>
+                <button class="mob-nav-item" id="mob_nav_trend" onclick="setMobileTab('trend')">
+                    <span class="mob-nav-icon">📈</span>
+                    <span data-i18n="mob_nav_trend_lbl">趋势结构</span>
+                </button>
+            </div>
+            <div class="iphone-home-indicator"></div>
         </div>
     </div>
 </div>
@@ -1348,7 +1860,34 @@ const I18N_DICT = {{
         m_sec1_t3: "Agent 身份与工作区",
         m_sec1_t4: "文本轨迹日志",
         m_sec2_title: "2. Protobuf 字段解析规则",
-        m_sec3_title: "3. 计费模型、配额周期与速率定义"
+        m_sec3_title: "3. 计费模型、配额周期与速率定义",
+        btn_view_pc: "桌面端",
+        btn_view_mobile: "手机端",
+        mob_today_vol_lbl: "今日消耗总量",
+        mob_today_cost_lbl: "今日实际成本",
+        mob_cache_save_desc: "上下文缓存节省 75%",
+        mob_cache_hit_title: "缓存命中率",
+        mob_cache_read_lbl: "缓存读取",
+        mob_cache_create_lbl: "缓存创建",
+        mob_cache_miss_lbl: "未命中",
+        mob_turns_req_lbl: "请求",
+        mob_prompt_lbl: "输入",
+        mob_output_lbl: "输出",
+        mob_top_workspaces_title: "今日活跃工作目录 Top 3",
+        mob_24h_rhythm_title: "今日 24小时活跃时钟",
+        mob_model_treemap_title: "今日模型分布占比 (Treemap)",
+        mob_role_share_title: "今日代理角色协作占比",
+        mob_5h_load_title: "当前 5小时滑动负载",
+        mob_hist_peak_bench: "历史单次 5h 峰值参考",
+        mob_load_intensity: "当前负载强度",
+        mob_week_velocity_title: "本自然周宏观推进",
+        mob_wow_growth: "周环比增长 (vs 上周)",
+        mob_7d_trend_title: "7天每日推进流 (Daily Trend)",
+        mob_thinking_ratio_title: "输出构成: 思维链 vs 响应代码",
+        mob_models_title: "模型舰队分配 (Model Allocation)",
+        mob_nav_today_lbl: "今日日报",
+        mob_nav_load_lbl: "负载时律",
+        mob_nav_trend_lbl: "趋势结构"
     }},
     en: {{
         app_title: "⚡ Antigravity CLI — Token & Cost Audit Dashboard",
@@ -1462,14 +2001,241 @@ const I18N_DICT = {{
         m_sec1_t3: "Agent Identity & Workspace",
         m_sec1_t4: "Transcript Logs",
         m_sec2_title: "2. Protobuf Field Parsing Rules",
-        m_sec3_title: "3. Pricing Model, Quota Cycles & Rate Metrics"
+        m_sec3_title: "3. Pricing Model, Quota Cycles & Rate Metrics",
+        btn_view_pc: "Desktop",
+        btn_view_mobile: "Mobile",
+        mob_today_vol_lbl: "Today's Volume",
+        mob_today_cost_lbl: "Today's Cost",
+        mob_cache_save_desc: "Context caching 75% savings",
+        mob_cache_hit_title: "Cache Hit Rate",
+        mob_cache_read_lbl: "Cache Read",
+        mob_cache_create_lbl: "Cache Create",
+        mob_cache_miss_lbl: "Miss",
+        mob_turns_req_lbl: "Reqs",
+        mob_prompt_lbl: "Prompt",
+        mob_output_lbl: "Output",
+        mob_top_workspaces_title: "Today's Top 3 Workspaces",
+        mob_24h_rhythm_title: "Today's 24-Hour Activity Rhythm",
+        mob_model_treemap_title: "Today's Model Allocation (Treemap)",
+        mob_role_share_title: "Today's Agent Role Share",
+        mob_5h_load_title: "Active 5-Hour Load",
+        mob_hist_peak_bench: "Historical 5h Peak Benchmark",
+        mob_load_intensity: "Current Load Intensity",
+        mob_week_velocity_title: "This Week Macro Velocity",
+        mob_wow_growth: "Week-over-Week Growth",
+        mob_7d_trend_title: "7-Day Daily Trend",
+        mob_thinking_ratio_title: "Output Split: Thinking vs Response",
+        mob_models_title: "Model Fleet Allocation",
+        mob_nav_today_lbl: "Daily Report",
+        mob_nav_load_lbl: "Load",
+        mob_nav_trend_lbl: "Trend"
     }}
 }};
 
 let currentLang = 'zh';
 let isCompactNum = true;
 let currentFilter = 'all';
+let currentViewMode = 'pc';
+let currentMobileTab = 'today';
 let chartInstances = {{}};
+
+let currentTz = (RAW_DATA && RAW_DATA.default_timezone) || 'auto';
+try {{
+    const savedTz = localStorage.getItem('agy_timezone');
+    if (savedTz) currentTz = savedTz;
+}} catch(e) {{}}
+
+let selectedDateStr = null;
+
+function setTimezone(tz) {{
+    currentTz = tz;
+    try {{ localStorage.setItem('agy_timezone', tz); }} catch(e) {{}}
+    const selGlobal = document.getElementById('tz_select_global');
+    if (selGlobal) selGlobal.value = tz;
+    
+    selectedDateStr = null;
+    renderDashboard();
+}}
+
+function getTzDateParts(epochSec, tz) {{
+    const date = new Date(epochSec * 1000);
+    if (!tz || tz === 'auto') {{
+        const y = date.getFullYear();
+        const m = date.getMonth();
+        const d = date.getDate();
+        const hr = date.getHours();
+        const min = date.getMinutes();
+        const sec = date.getSeconds();
+        const dow = (date.getDay() + 6) % 7;
+        const dateStr = `${{y}}-${{String(m + 1).padStart(2, '0')}}-${{String(d).padStart(2, '0')}}`;
+        return {{ year: y, month: m, day: d, hours: hr, minutes: min, seconds: sec, dayOfWeek: dow, dateStr }};
+    }}
+    try {{
+        const formatter = new Intl.DateTimeFormat('en-US', {{
+            timeZone: tz,
+            year: 'numeric', month: 'numeric', day: 'numeric',
+            hour: 'numeric', minute: 'numeric', second: 'numeric',
+            hour12: false
+        }});
+        const parts = formatter.formatToParts(date);
+        const map = {{}};
+        for (const p of parts) map[p.type] = p.value;
+        const y = parseInt(map.year, 10);
+        const m = parseInt(map.month, 10) - 1;
+        const d = parseInt(map.day, 10);
+        const hr = parseInt(map.hour, 10) % 24;
+        const min = parseInt(map.minute, 10);
+        const sec = parseInt(map.second, 10);
+        const tzDate = new Date(Date.UTC(y, m, d));
+        const dow = (tzDate.getUTCDay() + 6) % 7;
+        const dateStr = `${{y}}-${{String(m + 1).padStart(2, '0')}}-${{String(d).padStart(2, '0')}}`;
+        return {{ year: y, month: m, day: d, hours: hr, minutes: min, seconds: sec, dayOfWeek: dow, dateStr }};
+    }} catch(e) {{
+        const y = date.getFullYear();
+        const m = date.getMonth();
+        const d = date.getDate();
+        const hr = date.getHours();
+        const min = date.getMinutes();
+        const sec = date.getSeconds();
+        const dow = (date.getDay() + 6) % 7;
+        const dateStr = `${{y}}-${{String(m + 1).padStart(2, '0')}}-${{String(d).padStart(2, '0')}}`;
+        return {{ year: y, month: m, day: d, hours: hr, minutes: min, seconds: sec, dayOfWeek: dow, dateStr }};
+    }}
+}}
+
+function onDateSelected(dateVal) {{
+    if (!dateVal) return;
+    const nowSec = Date.now() / 1000;
+    const todayParts = getTzDateParts(nowSec, currentTz);
+    if (dateVal > todayParts.dateStr) {{
+        dateVal = todayParts.dateStr;
+    }}
+    selectedDateStr = dateVal;
+    renderDashboard();
+}}
+
+function changeReportDate(deltaDays) {{
+    const nowSec = Date.now() / 1000;
+    const todayParts = getTzDateParts(nowSec, currentTz);
+    const curDateStr = selectedDateStr || todayParts.dateStr;
+    if (deltaDays > 0 && curDateStr >= todayParts.dateStr) {{
+        return; // 已经是今天，不允许往后翻
+    }}
+    const [y, m, d] = curDateStr.split('-').map(Number);
+    const targetDate = new Date(Date.UTC(y, m - 1, d + deltaDays));
+    let targetDateStr = `${{targetDate.getUTCFullYear()}}-${{String(targetDate.getUTCMonth() + 1).padStart(2, '0')}}-${{String(targetDate.getUTCDate()).padStart(2, '0')}}`;
+    if (targetDateStr > todayParts.dateStr) {{
+        targetDateStr = todayParts.dateStr;
+    }}
+    selectedDateStr = targetDateStr;
+    renderDashboard();
+}}
+
+function resetReportDateToToday() {{
+    selectedDateStr = null;
+    renderDashboard();
+}}
+
+async function exportMobilePng(scale = 2) {{
+    if (typeof html2canvas === 'undefined') {{
+        alert(currentLang === 'zh' ? '截图组件加载中，请稍后再试...' : 'Screenshot engine loading, please try again...');
+        return;
+    }}
+    const frame = document.querySelector('.iphone-frame');
+    const scrollArea = document.getElementById('mob_scroll_area');
+    if (!scrollArea || !frame) return;
+
+    const btns = document.querySelectorAll('.btn-export');
+    btns.forEach(b => {{
+        if (b.innerText.trim() === `${{scale}}x`) b.classList.add('active');
+        else b.classList.remove('active');
+    }});
+
+    const activeBtn = Array.from(btns).find(b => b.innerText.trim() === `${{scale}}x`);
+    const origText = activeBtn ? activeBtn.innerText : '';
+    if (activeBtn) activeBtn.innerText = '⏳';
+
+    // 暂存原始样式
+    const origFrameHeight = frame.style.height;
+    const origFrameOverflow = frame.style.overflow;
+    const origScrollHeight = scrollArea.style.height;
+    const origScrollOverflow = scrollArea.style.overflow;
+    const origScrollPadding = scrollArea.style.paddingBottom;
+
+    try {{
+        // 1. 临时原地展开为全高度长图容器（保留所有图表Canvas与原生样式）
+        frame.style.height = 'auto';
+        frame.style.overflow = 'visible';
+        scrollArea.style.height = 'auto';
+        scrollArea.style.overflow = 'visible';
+        scrollArea.style.paddingBottom = '32px';
+
+        const canvas = await html2canvas(scrollArea, {{
+            scale: scale,
+            useCORS: true,
+            allowTaint: true,
+            backgroundColor: '#0c1017',
+            logging: false,
+            windowWidth: 393
+        }});
+
+        const imgData = canvas.toDataURL('image/png');
+        const link = document.createElement('a');
+        const nowSec = Date.now() / 1000;
+        const dStr = selectedDateStr || (getTzDateParts(nowSec, currentTz).dateStr);
+        link.download = `agy-daily-report-${{dStr}}-@${{scale}}x.png`;
+        link.href = imgData;
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+    }} catch (err) {{
+        console.error('Export PNG failed:', err);
+        alert((currentLang === 'zh' ? '导出长图失败: ' : 'Export failed: ') + (err && err.message ? err.message : ''));
+    }} finally {{
+        // 2. 无论成功与否，立即恢复原有 iPhone 模拟器视口高度
+        frame.style.height = origFrameHeight;
+        frame.style.overflow = origFrameOverflow;
+        scrollArea.style.height = origScrollHeight;
+        scrollArea.style.overflow = origScrollOverflow;
+        scrollArea.style.paddingBottom = origScrollPadding;
+        if (activeBtn) activeBtn.innerText = origText;
+    }}
+}}
+
+function setViewMode(mode) {{
+    currentViewMode = mode;
+    const btnPc = document.getElementById('btn_view_pc');
+    const btnMob = document.getElementById('btn_view_mobile');
+    if (btnPc) btnPc.classList.toggle('active', mode === 'pc');
+    if (btnMob) btnMob.classList.toggle('active', mode === 'mobile');
+    
+    const vPc = document.getElementById('view_desktop_container');
+    const vMob = document.getElementById('view_mobile_container');
+    if (vPc) vPc.style.display = mode === 'pc' ? 'block' : 'none';
+    if (vMob) vMob.style.display = mode === 'mobile' ? 'block' : 'none';
+
+    if (mode === 'mobile') {{
+        setTimeout(() => {{
+            if (chartInstances['mob_chart_today_hours']) chartInstances['mob_chart_today_hours'].resize();
+            if (chartInstances['mob_chart_week_days']) chartInstances['mob_chart_week_days'].resize();
+        }}, 60);
+    }}
+    try {{ localStorage.setItem('agy_view_mode', mode); }} catch(e) {{}}
+}}
+
+function setMobileTab(tab) {{
+    currentMobileTab = tab;
+    ['today', 'load', 'trend'].forEach(t => {{
+        const contentEl = document.getElementById(`mob_tab_${{t}}`);
+        const navEl = document.getElementById(`mob_nav_${{t}}`);
+        if (contentEl) contentEl.style.display = (t === tab) ? 'block' : 'none';
+        if (navEl) navEl.classList.toggle('active', t === tab);
+    }});
+    setTimeout(() => {{
+        if (tab === 'load' && chartInstances['mob_chart_today_hours']) chartInstances['mob_chart_today_hours'].resize();
+        if (tab === 'trend' && chartInstances['mob_chart_week_days']) chartInstances['mob_chart_week_days'].resize();
+    }}, 60);
+}}
 
 // ── 4-Digit Compact Formatting Algorithm ──
 function format4DigitCompact(n) {{
@@ -1570,24 +2336,86 @@ function renderDashboard() {{
         filteredConvs = filteredConvs.filter(c => c.workspace === targetWs);
     }}
 
-    // 2. Perform Client-Side Aggregations
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const yesterdayStart = new Date(todayStart.getTime() - 86400000);
-    const fiveHoursAgo = new Date(now.getTime() - 5 * 3600 * 1000);
-    const sevenDaysAgoRolling = new Date(now.getTime() - 7 * 86400 * 1000);
+    // 2. Perform Client-Side Aggregations with Timezone & Date Selection
+    const nowSec = Date.now() / 1000;
+    const nowTz = getTzDateParts(nowSec, currentTz);
+    const todayTzStr = nowTz.dateStr;
+    const activeDateStr = selectedDateStr || todayTzStr;
+    const isViewingToday = (activeDateStr === todayTzStr);
 
-    const dayOfWeek = (todayStart.getDay() + 6) % 7; // 0=Mon, 6=Sun
-    const weekStart = new Date(todayStart.getTime() - dayOfWeek * 86400000);
-    const lastWeekStart = new Date(weekStart.getTime() - 7 * 86400000);
-    const lastWeekEnd = weekStart;
+    const [ay, am, ad] = activeDateStr.split('-').map(Number);
+    const prevDateObj = new Date(Date.UTC(ay, am - 1, ad - 1));
+    const prevDateStr = `${{prevDateObj.getUTCFullYear()}}-${{String(prevDateObj.getUTCMonth() + 1).padStart(2, '0')}}-${{String(prevDateObj.getUTCDate()).padStart(2, '0')}}`;
 
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const lastMonthEnd = monthStart;
-    const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const daysInMonth = new Date(now.getFullYear(), now.getMonth() + 1, 0).getDate();
+    const elDateText = document.getElementById('mob_date_display_text');
+    const elDateInput = document.getElementById('mob_date_input');
+    const elBtnPrev = document.getElementById('mob_date_prev_btn');
+    const elBtnNext = document.getElementById('mob_date_next_btn');
+    const elExtTodayBtn = document.getElementById('mob_ext_today_btn');
+    const elLiveBadge = document.getElementById('mob_live_badge');
 
-    const sevenDaysAgoDate = new Date(todayStart.getTime() - 6 * 86400000);
+    if (elDateText) elDateText.innerText = activeDateStr;
+    if (elDateInput) {{
+        elDateInput.value = activeDateStr;
+        elDateInput.max = todayTzStr;
+    }}
+    
+    // 如果已经达到或超过今天，禁用后一天 ▶ 按钮
+    if (elBtnNext) {{
+        const isAtOrAfterToday = (activeDateStr >= todayTzStr);
+        elBtnNext.disabled = isAtOrAfterToday;
+        elBtnNext.style.opacity = isAtOrAfterToday ? '0.25' : '1';
+        elBtnNext.style.cursor = isAtOrAfterToday ? 'not-allowed' : 'pointer';
+    }}
+
+    // 外置「返回今日」快捷按钮
+    if (elExtTodayBtn) {{
+        elExtTodayBtn.style.display = isViewingToday ? 'none' : 'inline-flex';
+    }}
+
+    // 状态徽章三态精准判断 (LIVE / HISTORY / 未来)
+    if (elLiveBadge) {{
+        if (activeDateStr === todayTzStr) {{
+            elLiveBadge.innerText = 'LIVE';
+            elLiveBadge.style.background = 'var(--accent)';
+            elLiveBadge.style.color = 'hsl(220,18%,10%)';
+            elLiveBadge.style.border = 'none';
+        }} else if (activeDateStr < todayTzStr) {{
+            elLiveBadge.innerText = 'HISTORY';
+            elLiveBadge.style.background = 'hsla(270,75%,68%,0.15)';
+            elLiveBadge.style.color = 'var(--purple)';
+            elLiveBadge.style.border = '1px solid var(--purple)';
+        }} else {{
+            elLiveBadge.innerText = currentLang === 'zh' ? '未来' : 'FUTURE';
+            elLiveBadge.style.background = 'hsla(220,12%,25%,0.5)';
+            elLiveBadge.style.color = 'var(--text-2)';
+            elLiveBadge.style.border = '1px solid var(--bg-3)';
+        }}
+    }}
+
+    const selGlobal = document.getElementById('tz_select_global');
+    const selMob = document.getElementById('mob_tz_select');
+    if (selGlobal && selGlobal.value !== currentTz) selGlobal.value = currentTz;
+    if (selMob && selMob.value !== currentTz) selMob.value = currentTz;
+
+    const fiveHoursAgoSec = nowSec - 5 * 3600;
+    const sevenDaysAgoSec = nowSec - 7 * 86400;
+
+    const activeDateUtc = new Date(Date.UTC(ay, am - 1, ad));
+    const activeDow = (activeDateUtc.getUTCDay() + 6) % 7; // 0=Mon..6=Sun
+    const weekStartUtc = new Date(Date.UTC(ay, am - 1, ad - activeDow));
+    const weekStartStr = `${{weekStartUtc.getUTCFullYear()}}-${{String(weekStartUtc.getUTCMonth() + 1).padStart(2, '0')}}-${{String(weekStartUtc.getUTCDate()).padStart(2, '0')}}`;
+    const lastWeekStartUtc = new Date(Date.UTC(ay, am - 1, ad - activeDow - 7));
+    const lastWeekStartStr = `${{lastWeekStartUtc.getUTCFullYear()}}-${{String(lastWeekStartUtc.getUTCMonth() + 1).padStart(2, '0')}}-${{String(lastWeekStartUtc.getUTCDate()).padStart(2, '0')}}`;
+    const monthPrefix = `${{ay}}-${{String(am).padStart(2, '0')}}`;
+    const lastMonthPrefix = am === 1 ? `${{ay - 1}}-12` : `${{ay}}-${{String(am - 1).padStart(2, '0')}}`;
+    const daysInMonth = new Date(ay, am, 0).getDate();
+
+    const heatmapDateStrs = [];
+    for (let i = 6; i >= 0; i--) {{
+        const dObj = new Date(Date.UTC(ay, am - 1, ad - i));
+        heatmapDateStrs.push(`${{dObj.getUTCFullYear()}}-${{String(dObj.getUTCMonth() + 1).padStart(2, '0')}}-${{String(dObj.getUTCDate()).padStart(2, '0')}}`);
+    }}
 
     const periods = {{
         all: {{ turns: 0, uncached: 0, cached: 0, output: 0, thinking: 0, response: 0, actual_cost: 0, orig_cost: 0, savings: 0, total: 0 }},
@@ -1611,6 +2439,10 @@ function renderDashboard() {{
     const cacheTrendData = {{}};
     const quota5hBuckets = {{}};
     const minuteBuckets = {{}};
+    const todayWorkspaces = {{}};
+    const todayAgents = new Set();
+    const todayModels = {{}};
+    const todayMinutes = new Set();
 
     const MODEL_MAP = {{ 1298: "Gemini 3.7 Flash (High)", 1050: "Flash-Lite (Title/Summary)", 1299: "Gemini 3.7 Pro / Special" }};
 
@@ -1634,51 +2466,75 @@ function renderDashboard() {{
         const act_c = u * RAW_DATA.prices.uncached + c * RAW_DATA.prices.cached + o * RAW_DATA.prices.output;
         const orig_c = (u + c) * RAW_DATA.prices.uncached + o * RAW_DATA.prices.output;
         const sav_c = orig_c - act_c;
-        const dt = s.ts > 0 ? new Date(s.ts * 1000) : now;
 
         addPeriod("all", u, c, o, thk, rsp, act_c, orig_c, sav_c);
 
-        if (dt >= fiveHoursAgo) addPeriod("rolling_5h", u, c, o, thk, rsp, act_c, orig_c, sav_c);
-        if (dt >= sevenDaysAgoRolling) addPeriod("rolling_7d", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+        if (s.ts >= fiveHoursAgoSec) addPeriod("rolling_5h", u, c, o, thk, rsp, act_c, orig_c, sav_c);
+        if (s.ts >= sevenDaysAgoSec) addPeriod("rolling_7d", u, c, o, thk, rsp, act_c, orig_c, sav_c);
 
-        if (dt >= todayStart) {{
+        const p = getTzDateParts(s.ts, currentTz);
+
+        if (p.dateStr === activeDateStr) {{
             addPeriod("today", u, c, o, thk, rsp, act_c, orig_c, sav_c);
-            chartTodayHours[dt.getHours()].u += u;
-            chartTodayHours[dt.getHours()].c += c;
-            chartTodayHours[dt.getHours()].o += o;
-            chartTodayHours[dt.getHours()].cst += act_c;
-        }} else if (dt >= yesterdayStart && dt < todayStart) {{
+            chartTodayHours[p.hours].u += u;
+            chartTodayHours[p.hours].c += c;
+            chartTodayHours[p.hours].o += o;
+            chartTodayHours[p.hours].cst += act_c;
+
+            const ws = s.workspace || (s.conv_id && RAW_DATA.conversations[s.conv_id] && RAW_DATA.conversations[s.conv_id].workspace) || "Default Workspace";
+            if (!todayWorkspaces[ws]) todayWorkspaces[ws] = {{ turns: 0, uncached: 0, cached: 0, output: 0, total: 0, actual_cost: 0 }};
+            todayWorkspaces[ws].turns++;
+            todayWorkspaces[ws].uncached += u;
+            todayWorkspaces[ws].cached += c;
+            todayWorkspaces[ws].output += o;
+            todayWorkspaces[ws].total += (u + c + o);
+            todayWorkspaces[ws].actual_cost += act_c;
+
+            if (s.agent_id) todayAgents.add(s.agent_id);
+            else if (s.role_name) todayAgents.add(s.role_name);
+            else if (s.conv_id) todayAgents.add(s.conv_id);
+
+            const mname = MODEL_MAP[s.model_id] || `Model_${{s.model_id}}`;
+            if (!todayModels[mname]) todayModels[mname] = {{ turns: 0, uncached: 0, cached: 0, output: 0, total: 0, actual_cost: 0 }};
+            todayModels[mname].turns++;
+            todayModels[mname].uncached += u;
+            todayModels[mname].cached += c;
+            todayModels[mname].output += o;
+            todayModels[mname].total += (u + c + o);
+            todayModels[mname].actual_cost += act_c;
+
+            if (s.ts > 0) todayMinutes.add(Math.floor(s.ts / 60));
+        }} else if (p.dateStr === prevDateStr) {{
             addPeriod("yesterday", u, c, o, thk, rsp, act_c, orig_c, sav_c);
         }}
 
-        if (dt >= weekStart) {{
+        if (p.dateStr >= weekStartStr && p.dateStr <= activeDateStr) {{
             addPeriod("week", u, c, o, thk, rsp, act_c, orig_c, sav_c);
-            const wd = (dt.getDay() + 6) % 7;
-            chartWeekDays[wd].u += u;
-            chartWeekDays[wd].c += c;
-            chartWeekDays[wd].o += o;
-            chartWeekDays[wd].cst += act_c;
-        }} else if (dt >= lastWeekStart && dt < lastWeekEnd) {{
+            chartWeekDays[p.dayOfWeek].u += u;
+            chartWeekDays[p.dayOfWeek].c += c;
+            chartWeekDays[p.dayOfWeek].o += o;
+            chartWeekDays[p.dayOfWeek].cst += act_c;
+        }} else if (p.dateStr >= lastWeekStartStr && p.dateStr < weekStartStr) {{
             addPeriod("last_week", u, c, o, thk, rsp, act_c, orig_c, sav_c);
         }}
 
-        if (dt >= monthStart) {{
+        if (p.dateStr.startsWith(monthPrefix)) {{
             addPeriod("month", u, c, o, thk, rsp, act_c, orig_c, sav_c);
-            if (dt.getDate() <= daysInMonth) {{
-                chartMonthDays[dt.getDate()].u += u;
-                chartMonthDays[dt.getDate()].c += c;
-                chartMonthDays[dt.getDate()].o += o;
-                chartMonthDays[dt.getDate()].cst += act_c;
+            if (p.day <= daysInMonth) {{
+                chartMonthDays[p.day].u += u;
+                chartMonthDays[p.day].c += c;
+                chartMonthDays[p.day].o += o;
+                chartMonthDays[p.day].cst += act_c;
             }}
-        }} else if (dt >= lastMonthStart && dt < lastMonthEnd) {{
+        }} else if (p.dateStr.startsWith(lastMonthPrefix)) {{
             addPeriod("last_month", u, c, o, thk, rsp, act_c, orig_c, sav_c);
         }}
 
         // 5-Hour Cycle Chronological Block
         if (s.ts > 0) {{
             const blockIdx = Math.floor(s.ts / 18000);
-            const bDt = new Date(blockIdx * 18000 * 1000);
-            const bLabel = `${{String(bDt.getMonth()+1).padStart(2,'0')}}/${{String(bDt.getDate()).padStart(2,'0')}} ${{String(bDt.getHours()).padStart(2,'0')}}:${{String(bDt.getMinutes()).padStart(2,'0')}}`;
+            const bParts = getTzDateParts(blockIdx * 18000, currentTz);
+            const bLabel = `${{String(bParts.month+1).padStart(2,'0')}}/${{String(bParts.day).padStart(2,'0')}} ${{String(bParts.hours).padStart(2,'0')}}:${{String(bParts.minutes).padStart(2,'0')}}`;
             if (!quota5hBuckets[bLabel]) quota5hBuckets[bLabel] = {{ u: 0, c: 0, o: 0, cost: 0, turns: 0 }};
             quota5hBuckets[bLabel].u += u;
             quota5hBuckets[bLabel].c += c;
@@ -1688,18 +2544,17 @@ function renderDashboard() {{
         }}
 
         // Heatmap & Hourly
-        if (dt >= sevenDaysAgoDate) {{
-            const dayDiff = Math.floor((dt - sevenDaysAgoDate) / 86400000);
-            if (dayDiff >= 0 && dayDiff < 7) {{
-                const cell = heatmapGrid[dayDiff][dt.getHours()];
-                cell.total += (u + c + o);
-                cell.cost += act_c;
-                cell.turns++;
-                cell.uncached += u;
-                cell.cached += c;
-                cell.output += o;
-            }}
-            const hk = `${{dt.getFullYear()}}-${{String(dt.getMonth()+1).padStart(2,'0')}}-${{String(dt.getDate()).padStart(2,'0')}} ${{String(dt.getHours()).padStart(2,'0')}}:00`;
+        const hmIdx = heatmapDateStrs.indexOf(p.dateStr);
+        if (hmIdx >= 0) {{
+            const cell = heatmapGrid[hmIdx][p.hours];
+            cell.total += (u + c + o);
+            cell.cost += act_c;
+            cell.turns++;
+            cell.uncached += u;
+            cell.cached += c;
+            cell.output += o;
+
+            const hk = `${{p.dateStr}} ${{String(p.hours).padStart(2,'0')}}:00`;
             if (!cacheTrendData[hk]) cacheTrendData[hk] = {{ u: 0, c: 0, o: 0, tot: 0 }};
             cacheTrendData[hk].u += u;
             cacheTrendData[hk].c += c;
@@ -1731,7 +2586,7 @@ function renderDashboard() {{
 
         // Throughput & Concurrency
         if (s.ts > 0) {{
-            const minKey = `${{dt.getFullYear()}}-${{String(dt.getMonth()+1).padStart(2,'0')}}-${{String(dt.getDate()).padStart(2,'0')}} ${{String(dt.getHours()).padStart(2,'0')}}:${{String(dt.getMinutes()).padStart(2,'0')}}`;
+            const minKey = `${{p.dateStr}} ${{String(p.hours).padStart(2,'0')}}:${{String(p.minutes).padStart(2,'0')}}`;
             if (!minuteBuckets[minKey]) minuteBuckets[minKey] = {{ queries: 0, total_tokens: 0, output_tokens: 0, gen_dur: 0, active_convs: new Set(), step_tps_list: [] }};
             const mb = minuteBuckets[minKey];
             mb.queries++;
@@ -1905,7 +2760,7 @@ function renderDashboard() {{
     const p5hCacheRate = p5hPrompt > 0 ? (periods.rolling_5h.cached / p5hPrompt * 100) : 0;
     const pWkPrompt = periods.week.uncached + periods.week.cached;
     const pWkCacheRate = pWkPrompt > 0 ? (periods.week.cached / pWkPrompt * 100) : 0;
-    const dailyAvgWk = Math.floor(periods.week.total / (dayOfWeek + 1));
+    const dailyAvgWk = Math.floor(periods.week.total / (activeDow + 1));
 
     document.getElementById('container_quota_cards').innerHTML = `
     <div class="summary-grid" style="margin-bottom:20px;">
@@ -1978,10 +2833,12 @@ function renderDashboard() {{
     const colCosts = Array(24).fill(0);
 
     for (let i = 0; i < 7; i++) {{
-        const rDate = new Date(sevenDaysAgoDate.getTime() + i * 86400000);
-        const isToday = (rDate.toDateString() === now.toDateString());
+        const dStr = heatmapDateStrs[i];
+        const [y, m, d] = dStr.split('-').map(Number);
+        const rDate = new Date(Date.UTC(y, m - 1, d));
+        const isToday = (dStr === todayTzStr);
         const daysShort = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-        let dateLbl = `${{String(rDate.getMonth()+1).padStart(2,'0')}}/${{String(rDate.getDate()).padStart(2,'0')}} ${{daysShort[rDate.getDay()]}}`;
+        let dateLbl = `${{String(m).padStart(2,'0')}}/${{String(d).padStart(2,'0')}} ${{daysShort[rDate.getUTCDay()]}}`;
         if (isToday) dateLbl += " (Today)";
 
         let rowTotTok = 0, rowTotCst = 0;
@@ -2348,7 +3205,377 @@ function renderDashboard() {{
         }}
     }});
 
+    // ── Render Mobile View Content ──
+    renderMobileView(periods, peak5h, {{ peak_concurrent_agents: peakConcurrentAgents, peak_agent_tps: peakAgentTps }}, chartTodayHours, chartWeekDays, models, rolePivot, peak5hStartStr, peak5hEndStr, todayWorkspaces, todayAgents, todayModels, todayMinutes, activeDateStr);
+
     updateDomNumbers();
+}}
+
+function renderMobileView(periods, peak5h, tp, chartTodayHours, chartWeekDays, models, rolePivot, peak5hStartStr, peak5hEndStr, todayWorkspaces, todayAgents, todayModels, todayMinutes, activeDateStr) {{
+    const t = I18N_DICT[currentLang];
+    
+    // ── Tab 1: Today Pulse ──
+    const pTod = periods.today;
+    const pYest = periods.yesterday;
+    const todPrompt = pTod.uncached + pTod.cached;
+    const todCacheRate = todPrompt > 0 ? (pTod.cached / todPrompt * 100) : 0;
+    const todSavings = pTod.orig_cost - pTod.actual_cost;
+    const todSavPct = pTod.orig_cost > 0 ? (todSavings / pTod.orig_cost * 100) : 0;
+
+    // 动态更新卡片标题：[日期] 消耗总量 / [日期] 实际成本
+    const elCardTitle = document.getElementById('mob_today_card_title');
+    if (elCardTitle) {{
+        elCardTitle.innerText = `${{activeDateStr}} ${{currentLang === 'zh' ? '消耗总量' : 'Usage Volume'}}`;
+    }}
+    const elCardCostLbl = document.getElementById('mob_today_cost_lbl');
+    if (elCardCostLbl) {{
+        elCardCostLbl.innerText = `${{activeDateStr}} ${{currentLang === 'zh' ? '实际成本' : 'Actual Cost'}}`;
+    }}
+
+    // 1. 今日消耗总量与成本下标
+    const elTotal = document.getElementById('mob_today_total');
+    if (elTotal) {{
+        elTotal.setAttribute('data-raw-tok', pTod.total);
+        elTotal.innerText = isCompactNum ? format4DigitCompact(pTod.total) : pTod.total.toLocaleString();
+    }}
+
+    // 环比昨日 (红涨绿跌)
+    const elDodPill = document.getElementById('mob_today_dod_pill');
+    if (elDodPill) {{
+        const delta = pTod.total - pYest.total;
+        let dodPct = 0;
+        if (pYest.total > 0) {{
+            dodPct = (delta / pYest.total * 100);
+        }} else if (pTod.total > 0) {{
+            dodPct = 100.0;
+        }}
+        if (delta >= 0) {{
+            elDodPill.style.color = '#f87171'; // 红涨
+            elDodPill.style.borderColor = 'hsla(0, 85%, 65%, 0.3)';
+            elDodPill.innerText = `▲ +${{format4DigitCompact(delta)}} (+${{dodPct.toFixed(1)}}%)`;
+        }} else {{
+            elDodPill.style.color = '#4ade80'; // 绿跌
+            elDodPill.style.borderColor = 'hsla(142, 70%, 50%, 0.3)';
+            elDodPill.innerText = `▼ -${{format4DigitCompact(Math.abs(delta))}} (${{dodPct.toFixed(1)}}%)`;
+        }}
+    }}
+
+    const elCost = document.getElementById('mob_today_cost');
+    if (elCost) elCost.innerText = `$${{pTod.actual_cost.toFixed(4)}}`;
+    const elSavePill = document.getElementById('mob_today_savings_pill');
+    if (elSavePill) {{
+        if (todSavings > 0.0001) {{
+            elSavePill.style.display = 'inline-flex';
+            elSavePill.innerText = `▼ -$${{todSavings.toFixed(4)}} (${{todSavPct.toFixed(0)}}% off)`;
+        }} else {{
+            elSavePill.style.display = 'none';
+        }}
+    }}
+
+    // 排1：N请求 / 输入 / 输出
+    const elReqs = document.getElementById('mob_today_reqs');
+    if (elReqs) elReqs.innerText = pTod.turns.toLocaleString();
+    const elInTok = document.getElementById('mob_today_in_tok');
+    if (elInTok) elInTok.innerText = format4DigitCompact(todPrompt);
+    const elOutTok = document.getElementById('mob_today_out_tok');
+    if (elOutTok) elOutTok.innerText = format4DigitCompact(pTod.output);
+
+    // 排2：N个AGENTS / M TPM avg. / H QPM avg.
+    const agentCount = todayAgents ? Math.max(todayAgents.size, tp.peak_concurrent_agents || 1) : (tp.peak_concurrent_agents || 1);
+    const activeMins = todayMinutes ? Math.max(1, todayMinutes.size) : 1;
+    const avgTpm = pTod.total / activeMins;
+    const avgQpm = (pTod.turns / activeMins).toFixed(1);
+
+    const elAgents = document.getElementById('mob_today_agents_count');
+    if (elAgents) elAgents.innerText = `${{agentCount}}`;
+    const elTpm = document.getElementById('mob_today_tpm_avg');
+    if (elTpm) elTpm.innerText = `${{format4DigitCompact(avgTpm)}}`;
+    const elQpm = document.getElementById('mob_today_qpm_avg');
+    if (elQpm) elQpm.innerText = `${{avgQpm}}`;
+
+    // 2. 缓存命中率及 读取 / 创建 / 未命中
+    const elCacheRate = document.getElementById('mob_today_cache_rate');
+    if (elCacheRate) elCacheRate.innerText = `${{todCacheRate.toFixed(1)}}%`;
+    const elCacheRead = document.getElementById('mob_cache_read');
+    if (elCacheRead) elCacheRead.innerText = format4DigitCompact(pTod.cached);
+    const elCacheCreate = document.getElementById('mob_cache_create');
+    if (elCacheCreate) elCacheCreate.innerText = "0";
+    const elCacheMiss = document.getElementById('mob_cache_miss');
+    if (elCacheMiss) elCacheMiss.innerText = format4DigitCompact(pTod.uncached);
+
+    // 3. Top 3 Workspaces (包含缓存命中率)
+    const elWsCont = document.getElementById('mob_top_workspaces_container');
+    if (elWsCont) {{
+        const sortedWs = Object.entries(todayWorkspaces || {{}}).sort((a, b) => b[1].total - a[1].total).slice(0, 3);
+        const totalTodayTok = pTod.total || 1;
+        let wsHtml = "";
+        if (sortedWs.length === 0) {{
+            wsHtml = `<div style="font-size:0.75rem;color:var(--text-2);text-align:center;padding:12px 0;">${{currentLang === 'zh' ? '今日暂无工作区活动' : 'No workspace activity today'}}</div>`;
+        }} else {{
+            sortedWs.forEach(([wsPath, wsData], idx) => {{
+                const parts = wsPath.split('/').filter(Boolean);
+                const shortName = parts.length > 0 ? parts[parts.length - 1] : wsPath;
+                const pct = (wsData.total / totalTodayTok * 100).toFixed(1);
+                const wsPrompt = wsData.cached + wsData.uncached;
+                const wsCacheRate = wsPrompt > 0 ? (wsData.cached / wsPrompt * 100).toFixed(1) : "0.0";
+                const badgeColors = ['var(--accent)', 'var(--blue)', 'var(--purple)'];
+                const color = badgeColors[idx] || 'var(--blue)';
+                wsHtml += `
+                <div style="margin-bottom:${{idx === sortedWs.length - 1 ? '0' : '8px'}};background:var(--bg-1);border:1px solid var(--bg-3);border-radius:var(--radius-md);padding:8px 10px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                        <div style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:68%;">
+                            <span style="font-size:0.68rem;font-weight:700;background:var(--bg-3);color:${{color}};width:16px;height:16px;display:inline-flex;align-items:center;justify-content:center;border-radius:4px;">${{idx+1}}</span>
+                            <strong style="font-size:0.8rem;color:var(--text-0);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${{wsPath}}">${{shortName}}</strong>
+                        </div>
+                        <div style="font-size:0.75rem;font-weight:700;color:var(--accent);text-align:right;">
+                            $${{wsData.actual_cost.toFixed(4)}} <span style="font-size:0.68rem;color:var(--text-2);font-weight:400;">(${{pct}}%)</span>
+                        </div>
+                    </div>
+                    <div style="display:flex;justify-content:space-between;font-size:0.7rem;color:var(--text-2);margin-bottom:4px;">
+                        <span>${{wsData.turns}} ${{currentLang === 'zh' ? '请求' : 'reqs'}} · ${{format4DigitCompact(wsData.total)}} tok</span>
+                        <span style="color:var(--teal);font-weight:600;">${{currentLang === 'zh' ? '缓存命中' : 'Cache'}} ${{wsCacheRate}}%</span>
+                    </div>
+                    <div style="height:4px;background:var(--bg-2);border-radius:2px;overflow:hidden;">
+                        <div style="width:${{pct}}%;height:100%;background:${{color}};border-radius:2px;"></div>
+                    </div>
+                </div>
+                `;
+            }});
+        }}
+        elWsCont.innerHTML = wsHtml;
+    }}
+
+    // 4. Today's 24h Rhythm Single-Row Heatmap (Table)
+    const hoursTokens = chartTodayHours.map(h => h.u + h.c + h.o);
+    const maxHourTok = Math.max(0, ...hoursTokens);
+    const peakHourIdx = hoursTokens.indexOf(maxHourTok);
+    const elPeakBadge = document.getElementById('mob_24h_peak_badge');
+    if (elPeakBadge) {{
+        if (maxHourTok > 0) {{
+            elPeakBadge.innerText = currentLang === 'zh' ? `峰值 ${{String(peakHourIdx).padStart(2,'0')}}:00 (${{format4DigitCompact(maxHourTok)}})` : `Peak ${{String(peakHourIdx).padStart(2,'0')}}:00 (${{format4DigitCompact(maxHourTok)}})`;
+        }} else {{
+            elPeakBadge.innerText = currentLang === 'zh' ? '暂无消耗' : 'No activity';
+        }}
+    }}
+
+    const elHeatmapCont = document.getElementById('mob_today_heatmap_container');
+    if (elHeatmapCont) {{
+        let cellsHtml = "";
+        for (let h = 0; h < 24; h++) {{
+            const tok = hoursTokens[h];
+            const isPeak = (h === peakHourIdx && maxHourTok > 0);
+            let bg = "var(--bg-2)";
+            let borderStyle = "1px solid var(--bg-3)";
+            if (tok > 0 && maxHourTok > 0) {{
+                const ratio = Math.min(1, Math.max(0.18, tok / maxHourTok));
+                bg = `hsla(160, 70%, 50%, ${{ratio.toFixed(2)}})`;
+                if (isPeak) {{
+                    borderStyle = "1px solid var(--orange)";
+                }}
+            }}
+            const hrStr = String(h).padStart(2, '0');
+            cellsHtml += `<td style="background:${{bg}};border:${{borderStyle}};height:24px;border-radius:3px;cursor:pointer;padding:0;" title="${{hrStr}}:00 · ${{format4DigitCompact(tok)}} Tokens"></td>`;
+        }}
+        elHeatmapCont.innerHTML = `
+        <table style="width:100%;border-collapse:separate;border-spacing:2px;table-layout:fixed;">
+            <tr>${{cellsHtml}}</tr>
+        </table>
+        `;
+    }}
+
+    // 5. Today's Model Treemap (模型名在图例中，不在图中展示)
+    const elTreemapCont = document.getElementById('mob_model_treemap_container');
+    const elTreemapLegend = document.getElementById('mob_model_treemap_legend');
+    if (elTreemapCont && elTreemapLegend) {{
+        const sortedModels = Object.entries(todayModels || {{}}).sort((a, b) => b[1].total - a[1].total);
+        const totalModTok = sortedModels.reduce((acc, m) => acc + m[1].total, 0) || 1;
+        const modelColors = [
+            'hsl(160, 70%, 45%)',
+            'hsl(270, 75%, 65%)',
+            'hsl(210, 85%, 60%)',
+            'hsl(32, 95%, 55%)'
+        ];
+
+        let treemapHtml = "";
+        let legendHtml = "";
+
+        if (sortedModels.length === 0) {{
+            treemapHtml = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.75rem;color:var(--text-2);">${{currentLang === 'zh' ? '今日暂无模型消耗' : 'No model activity today'}}</div>`;
+        }} else {{
+            sortedModels.forEach(([mName, mData], idx) => {{
+                const pct = (mData.total / totalModTok * 100);
+                const color = modelColors[idx % modelColors.length];
+                const pctStr = `${{pct.toFixed(1)}}%`;
+                
+                treemapHtml += `
+                <div style="flex:${{pct.toFixed(2)}};background:${{color}};border-radius:4px;display:flex;align-items:center;justify-content:center;transition:all 0.2s ease;min-width:${{pct > 6 ? '36px' : '10px'}};position:relative;overflow:hidden;" title="${{mName}}: ${{format4DigitCompact(mData.total)}} Tokens (${{pctStr}})">
+                    ${{pct >= 14 ? `<span style="font-size:0.72rem;font-weight:800;color:hsl(220,18%,10%);letter-spacing:-0.02em;">${{pctStr}}</span>` : ''}}
+                </div>
+                `;
+
+                legendHtml += `
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.75rem;">
+                    <div style="display:flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:65%;">
+                        <span style="width:8px;height:8px;border-radius:50%;background:${{color}};display:inline-block;flex-shrink:0;"></span>
+                        <span style="color:var(--text-1);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${{mName}}</span>
+                    </div>
+                    <div style="font-weight:700;color:var(--text-0);">
+                        ${{format4DigitCompact(mData.total)}} <span style="font-size:0.7rem;color:var(--text-2);font-weight:400;">(${{pctStr}})</span>
+                    </div>
+                </div>
+                `;
+            }});
+        }}
+        elTreemapCont.innerHTML = treemapHtml;
+        elTreemapLegend.innerHTML = legendHtml;
+    }}
+
+    // ── Tab 2: Load Pulse ──
+    const p5h = periods.rolling_5h;
+    const el5hTok = document.getElementById('mob_5h_tok');
+    if (el5hTok) {{
+        el5hTok.setAttribute('data-raw-tok', p5h.total);
+        el5hTok.innerText = isCompactNum ? format4DigitCompact(p5h.total) : p5h.total.toLocaleString();
+    }}
+    const el5hCost = document.getElementById('mob_5h_cost');
+    if (el5hCost) el5hCost.innerText = `$${{p5h.actual_cost.toFixed(4)}}`;
+    const el5hTurns = document.getElementById('mob_5h_turns');
+    if (el5hTurns) el5hTurns.innerText = p5h.turns.toLocaleString();
+
+    const el5hPeakVal = document.getElementById('mob_5h_peak_val');
+    if (el5hPeakVal) el5hPeakVal.innerText = `${{format4DigitCompact(peak5h.tokens)}} Tokens`;
+    const loadPct = peak5h.tokens > 0 ? (p5h.total / peak5h.tokens * 100) : 0;
+    const el5hPeakPct = document.getElementById('mob_5h_peak_pct');
+    if (el5hPeakPct) el5hPeakPct.innerText = `${{loadPct.toFixed(0)}}%`;
+    const el5hPeakTime = document.getElementById('mob_5h_peak_time');
+    if (el5hPeakTime) el5hPeakTime.innerText = `${{peak5hStartStr}} ~ ${{peak5hEndStr}}`;
+
+    const elPeakAgents = document.getElementById('mob_peak_agents');
+    if (elPeakAgents) elPeakAgents.innerText = `${{tp.peak_concurrent_agents || 1}} 🤖`;
+    const elPeakTps = document.getElementById('mob_peak_tps');
+    if (elPeakTps) elPeakTps.innerHTML = `${{(tp.peak_agent_tps || 0).toFixed(0)}} <span style="font-size:0.5em;font-weight:400;">tok/s</span>`;
+
+    // Role Share List (in Tab 2)
+    const elRoleCont = document.getElementById('mob_role_share_container');
+    if (elRoleCont) {{
+        const totalRoleTok = Object.values(rolePivot).reduce((acc, r) => acc + r.total, 0);
+        const sortedRoles = Object.entries(rolePivot).sort((a, b) => b[1].total - a[1].total);
+        let roleHtml = "";
+        for (const [rName, rData] of sortedRoles) {{
+            const pct = totalRoleTok > 0 ? (rData.total / totalRoleTok * 100).toFixed(1) : 0;
+            roleHtml += `
+            <div style="margin-bottom:8px;">
+                <div style="display:flex;justify-content:space-between;font-size:0.75rem;margin-bottom:3px;">
+                    <span style="color:var(--text-1);font-weight:600;">${{rName}}</span>
+                    <span style="color:var(--accent);font-weight:700;">${{pct}}% <span style="font-size:0.7rem;color:var(--text-2);font-weight:400;">(${{format4DigitCompact(rData.total)}})</span></span>
+                </div>
+                <div style="height:5px;background:var(--bg-2);border-radius:3px;overflow:hidden;">
+                    <div style="width:${{pct}}%;height:100%;background:var(--teal);border-radius:3px;"></div>
+                </div>
+            </div>
+            `;
+        }}
+        elRoleCont.innerHTML = roleHtml || `<div style="font-size:0.75rem;color:var(--text-2);">暂无数据</div>`;
+    }}
+
+    // ── Tab 3: Trends & Structure ──
+    const pWk = periods.week;
+    const p7d = periods.rolling_7d;
+    const pLastWk = periods.last_week;
+
+    const elWkTotal = document.getElementById('mob_week_total');
+    if (elWkTotal) {{
+        elWkTotal.setAttribute('data-raw-tok', pWk.total);
+        elWkTotal.innerText = isCompactNum ? format4DigitCompact(pWk.total) : pWk.total.toLocaleString();
+    }}
+    const elWkCost = document.getElementById('mob_week_cost');
+    if (elWkCost) elWkCost.innerText = `$${{pWk.actual_cost.toFixed(4)}}`;
+    const el7dTotal = document.getElementById('mob_7d_total');
+    if (el7dTotal) el7dTotal.innerText = format4DigitCompact(p7d.total);
+
+    let wowPct = 0;
+    if (pLastWk.total > 0) {{
+        wowPct = ((pWk.total - pLastWk.total) / pLastWk.total * 100);
+    }} else if (pWk.total > 0) {{
+        wowPct = 100.0;
+    }}
+    const elWowVal = document.getElementById('mob_wow_val');
+    if (elWowVal) {{
+        const sign = wowPct >= 0 ? "+" : "";
+        elWowVal.innerText = `${{sign}}${{wowPct.toFixed(1)}}%`;
+        elWowVal.style.color = wowPct >= 0 ? "var(--purple)" : "var(--text-1)";
+    }}
+
+    // 7-Day Chart
+    destroyChart('mob_chart_week_days');
+    const ctxWeek = document.getElementById('mob_chart_week_days');
+    if (ctxWeek) {{
+        const weekLabelsShort = currentLang === 'zh' ? ["一", "二", "三", "四", "五", "六", "日"] : ["M", "T", "W", "T", "F", "S", "S"];
+        chartInstances['mob_chart_week_days'] = new Chart(ctxWeek, {{
+            type: 'bar',
+            data: {{
+                labels: weekLabelsShort,
+                datasets: [
+                    {{ label: 'Uncached', data: chartWeekDays.map(d => d.u), backgroundColor: 'hsl(210,85%,62%)', borderRadius: 3, stack: '1' }},
+                    {{ label: 'Cached', data: chartWeekDays.map(d => d.c), backgroundColor: 'hsl(160,70%,50%)', borderRadius: 3, stack: '1' }},
+                    {{ label: 'Output', data: chartWeekDays.map(d => d.o), backgroundColor: 'hsl(32,95%,60%)', borderRadius: 3, stack: '1' }}
+                ]
+            }},
+            options: {{
+                responsive: true, maintainAspectRatio: false,
+                plugins: {{ legend: {{ display: false }}, tooltip: {{ callbacks: {{ label: ctx => ` ${{ctx.dataset.label}}: ${{format4DigitCompact(ctx.parsed.y)}}` }} }} }},
+                scales: {{
+                    x: {{ stacked: true, grid: {{ display: false }}, ticks: {{ font: {{ size: 9 }} }} }},
+                    y: {{ stacked: true, grid: {{ color: 'hsl(220,12%,16%)' }}, ticks: {{ font: {{ size: 8 }}, callback: v => format4DigitCompact(v) }} }}
+                }}
+            }}
+        }});
+    }}
+
+    // Thinking vs Response
+    const totOut = periods.all.output;
+    const totThink = periods.all.thinking;
+    const totResp = periods.all.response;
+    const thinkPct = totOut > 0 ? (totThink / totOut * 100) : 0;
+    const respPct = totOut > 0 ? (totResp / totOut * 100) : 0;
+    const thinkMultiplier = totResp > 0 ? (totThink / totResp).toFixed(2) : "0.00";
+
+    const elThinkMultiplier = document.getElementById('mob_think_multiplier');
+    if (elThinkMultiplier) elThinkMultiplier.innerText = `${{thinkMultiplier}}x ${{currentLang === 'zh' ? '思考深度' : 'multiplier'}}`;
+    const barThink = document.getElementById('mob_bar_think');
+    const barResp = document.getElementById('mob_bar_resp');
+    if (barThink) barThink.style.width = `${{thinkPct}}%`;
+    if (barResp) barResp.style.width = `${{respPct}}%`;
+    const elThinkTot = document.getElementById('mob_think_tot');
+    if (elThinkTot) elThinkTot.innerText = format4DigitCompact(totThink);
+    const elThinkPct = document.getElementById('mob_think_pct');
+    if (elThinkPct) elThinkPct.innerText = `${{thinkPct.toFixed(1)}}%`;
+    const elRespTot = document.getElementById('mob_resp_tot');
+    if (elRespTot) elRespTot.innerText = format4DigitCompact(totResp);
+
+    // Models Container
+    const elModelsCont = document.getElementById('mob_models_container');
+    if (elModelsCont) {{
+        const totalModTok = Object.values(models).reduce((acc, m) => acc + m.uncached + m.cached + m.output, 0);
+        const sortedMods = Object.entries(models).sort((a, b) => (b[1].uncached+b[1].cached+b[1].output) - (a[1].uncached+a[1].cached+a[1].output));
+        let modHtml = "";
+        for (const [mName, mData] of sortedMods) {{
+            const mTok = mData.uncached + mData.cached + mData.output;
+            const pct = totalModTok > 0 ? (mTok / totalModTok * 100).toFixed(1) : 0;
+            modHtml += `
+            <div style="margin-bottom:8px;">
+                <div style="display:flex;justify-content:space-between;font-size:0.75rem;margin-bottom:3px;">
+                    <span style="color:var(--text-1);font-weight:600;">${{mName}}</span>
+                    <span style="color:var(--purple);font-weight:700;">${{pct}}% <span style="font-size:0.7rem;color:var(--text-2);font-weight:400;">(${{format4DigitCompact(mTok)}})</span></span>
+                </div>
+                <div style="height:5px;background:var(--bg-2);border-radius:3px;overflow:hidden;">
+                    <div style="width:${{pct}}%;height:100%;background:var(--purple);border-radius:3px;"></div>
+                </div>
+            </div>
+            `;
+        }}
+        elModelsCont.innerHTML = modHtml || `<div style="font-size:0.75rem;color:var(--text-2);">暂无数据</div>`;
+    }}
 }}
 
 function updateDomNumbers() {{
@@ -2395,6 +3622,17 @@ function setLang(lang) {{
     try {{ localStorage.setItem('agy_report_lang', lang); }} catch(e) {{}}
 }}
 
+// Update Mobile Clock to real local time
+function updateMobClock() {{
+    const now = new Date();
+    const clockEl = document.getElementById('mob_clock');
+    if (clockEl) {{
+        clockEl.innerText = `${{now.getHours()}}:${{String(now.getMinutes()).padStart(2, '0')}}`;
+    }}
+}}
+setInterval(updateMobClock, 30000);
+updateMobClock();
+
 // Initialize preferences from localStorage
 try {{
     const savedLang = localStorage.getItem('agy_report_lang');
@@ -2405,9 +3643,16 @@ try {{
     if (savedFmt) {{
         isCompactNum = (savedFmt === 'compact');
     }}
+    const savedView = localStorage.getItem('agy_view_mode');
+    if (savedView && (savedView === 'pc' || savedView === 'mobile')) {{
+        currentViewMode = savedView;
+    }} else if (window.innerWidth <= 600) {{
+        currentViewMode = 'mobile';
+    }}
 }} catch(e) {{}}
 
-// Trigger initial render
+// Trigger initial render & view mode setup
+setViewMode(currentViewMode);
 setLang(currentLang);
 </script>
 
@@ -2471,9 +3716,10 @@ def main():
     parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT_PATH, help=f"Output HTML report path (default: {DEFAULT_OUTPUT_PATH})")
     parser.add_argument("--open", action="store_true", default=True, help="Automatically open generated HTML report in browser (default: True)")
     parser.add_argument("--no-open", action="store_false", dest="open", help="Do not open browser automatically")
+    parser.add_argument("--tz", "--timezone", default="auto", dest="timezone", help="Specify report timezone (e.g. 'auto', 'UTC', 'Asia/Shanghai', '+8', default: 'auto')")
     args = parser.parse_args()
 
-    generate_html_report(output_path=args.output, open_browser=args.open)
+    generate_html_report(output_path=args.output, open_browser=args.open, timezone=args.timezone)
 
 if __name__ == "__main__":
     main()

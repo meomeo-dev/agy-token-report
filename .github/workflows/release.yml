@@ -39,6 +39,7 @@ jobs:
           python -m pip install --upgrade pip build
           python deploy/packages/release.py build --source-dir . --output-dir dist
           python deploy/packages/release.py verify --artifact-dir dist
+          python -m pip install --no-input dist/*.whl
           python -m compileall -q src tests
           python -m unittest discover -s tests -v
 

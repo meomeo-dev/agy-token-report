@@ -40,6 +40,9 @@ class TestReleaseWorkflowContract(unittest.TestCase):
         self.assertIn("github.ref", self.release)
         self.assertIn("cosign verify-blob", self.release)
 
+    def test_release_workflow_installs_built_wheel_before_importing_tests(self):
+        self.assertIn("python -m pip install --no-input dist/*.whl", self.release)
+
     def test_manual_workflow_cannot_enter_publish_job(self):
         publish = self.release.split("  publish:", 1)[1]
         self.assertIn(

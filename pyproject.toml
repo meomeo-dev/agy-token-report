@@ -1,21 +1,20 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=69.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-token-report"
 version = "0.3.0"
-description = "High-performance token usage, cost audit, and throughput telemetry dashboard for Google Antigravity CLI (agy)."
+description = "Privacy-preserving multi-tool token usage collector and local cost audit dashboard."
 readme = "README.md"
 authors = [
     { name = "Antigravity Open Source Community" }
 ]
-license = { text = "MIT" }
+license = "MIT"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
@@ -28,7 +27,9 @@ classifiers = [
     "Topic :: Utilities"
 ]
 requires-python = ">=3.8"
-dependencies = []
+dependencies = [
+    "cryptography>=41,<45",
+]
 
 [project.urls]
 Homepage = "https://github.com/meomeo-dev/agy-token-report"
@@ -38,6 +39,12 @@ Issues = "https://github.com/meomeo-dev/agy-token-report/issues"
 [project.scripts]
 agy-token-report = "agy_token_report.cli:main"
 agy-tokens = "agy_token_report.cli:main"
+agy-collector = "src.collector.cli:main"
+agy-macos-install = "src.collector.macos_install:main"
 
 [tool.setuptools.packages.find]
-include = ["agy_token_report*"]
+include = ["agy_token_report*", "src*"]
+
+[tool.setuptools.package-data]
+"src.model_registry" = ["registry.yaml"]
+"src.collector" = ["assets/*.plist.template"]

@@ -1,0 +1,128 @@
+{
+  "registry_revision": "registry-2026-08-20-3",
+  "models": [
+    {
+      "model_id": "agy_sqlite_conversation_v1",
+      "tool": "agy",
+      "source_kind": "sqlite",
+      "status": "active",
+      "priority": 100,
+      "match": {
+        "schema_digest": "5adfdfaf6f5fe2c2af76a08af1fe1b42d99c90923b0a725a985608ae651cb235",
+        "all": [
+          {"field": "sqlite.steps.idx", "type": "integer"},
+          {"field": "sqlite.steps.metadata", "type": "bytes"},
+          {"field": "sqlite.trajectory_meta.trajectory_id", "type": "string"},
+          {"field": "sqlite.trajectory_metadata_blob.data", "type": "bytes"}
+        ]
+      },
+      "projection": {
+        "source_model_version": "agy_sqlite_conversation_v1",
+        "canonical_schema_version": "raw_event_v1",
+        "privacy_policy_version": "agy-v1",
+        "storage_schema_version": "storage_event_v1",
+        "analytical_projection_version": "usage_fact_v1",
+        "registry_revision": "registry-2026-08-20-3"
+      }
+    },
+    {
+      "model_id": "codex_jsonl_rollout_v1",
+      "tool": "codex",
+      "source_kind": "jsonl",
+      "status": "active",
+      "priority": 100,
+      "match": {
+        "all": [
+          {"field": "type", "type": "string"},
+          {"field": "payload.type", "type": "string", "in": ["token_count"]},
+          {"field": "payload.info.total_token_usage", "type": "mapping"},
+          {"field": "payload.info.model_context_window", "type": "integer"}
+        ]
+      },
+      "projection": {
+        "source_model_version": "codex_jsonl_rollout_v1",
+        "canonical_schema_version": "raw_event_v1",
+        "privacy_policy_version": "codex-v1",
+        "storage_schema_version": "storage_event_v1",
+        "analytical_projection_version": "usage_fact_v1",
+        "registry_revision": "registry-2026-08-20-3"
+      }
+    },
+    {
+      "model_id": "claude_jsonl_usage_v1",
+      "tool": "claude",
+      "source_kind": "jsonl",
+      "status": "active",
+      "priority": 100,
+      "match": {
+        "all": [
+          {"field": "message.usage.input_tokens", "type": "integer"},
+          {"field": "message.usage.output_tokens", "type": "integer"},
+          {"field": "message.model", "type": "string"}
+        ]
+      },
+      "projection": {
+        "source_model_version": "claude_jsonl_usage_v1",
+        "canonical_schema_version": "raw_event_v1",
+        "privacy_policy_version": "claude-v1",
+        "storage_schema_version": "storage_event_v1",
+        "analytical_projection_version": "usage_fact_v1",
+        "registry_revision": "registry-2026-08-20-3"
+      }
+    },
+    {
+      "model_id": "opencode_sqlite_message_v1",
+      "tool": "opencode",
+      "source_kind": "sqlite",
+      "status": "active",
+      "priority": 100,
+      "match": {
+        "schema_digest": "b552e94908d9369b5d53402d199133a5f1e1d3e995ae2f84065e9e70dcc8520f",
+        "all": [
+          {"field": "sqlite.message.id", "type": "string"},
+          {"field": "sqlite.message.session_id", "type": "string"},
+          {"field": "sqlite.message.data", "type": "string"},
+          {"field": "sqlite.part.message_id", "type": "string"},
+          {"field": "sqlite.part.data", "type": "string"},
+          {"field": "sqlite.session.id", "type": "string"},
+          {"field": "provider_id", "type": "string"},
+          {"field": "model_id", "type": "string"},
+          {"field": "part_types", "type": "sequence"}
+        ]
+      },
+      "projection": {
+        "source_model_version": "opencode_sqlite_message_v1",
+        "canonical_schema_version": "raw_event_v1",
+        "privacy_policy_version": "opencode-v1",
+        "storage_schema_version": "storage_event_v1",
+        "analytical_projection_version": "usage_fact_v1",
+        "registry_revision": "registry-2026-08-20-3"
+      }
+    },
+    {
+      "model_id": "pi_jsonl_usage_v2",
+      "tool": "pi",
+      "source_kind": "jsonl",
+      "status": "active",
+      "priority": 100,
+      "match": {
+        "all": [
+          {"field": "entry_type", "type": "string", "in": ["message"]},
+          {"field": "provider_id", "type": "string"},
+          {"field": "model_id", "type": "string"},
+          {"field": "api", "type": "string"},
+          {"field": "usage.input", "type": "integer"},
+          {"field": "timestamp", "unit": "unix_milliseconds"}
+        ]
+      },
+      "projection": {
+        "source_model_version": "pi_jsonl_usage_v2",
+        "canonical_schema_version": "raw_event_v1",
+        "privacy_policy_version": "pi-v1",
+        "storage_schema_version": "storage_event_v1",
+        "analytical_projection_version": "usage_fact_v1",
+        "registry_revision": "registry-2026-08-20-3"
+      }
+    }
+  ]
+}

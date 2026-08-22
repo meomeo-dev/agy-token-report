@@ -4,7 +4,7 @@
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/downloads/)
 [![Release](https://img.shields.io/badge/release-v0.3.0-emerald.svg)](https://github.com/meomeo-dev/agy-token-report/releases)
 [![Zero Backend](https://img.shields.io/badge/architecture-100%25%20reactive%20client-blueviolet.svg)]()
-[![Zero Dependencies](https://img.shields.io/badge/dependencies-0%20external%20python-brightgreen.svg)]()
+[![Minimal Dependencies](https://img.shields.io/badge/dependencies-minimal%20%7C%20encrypted%20runtime-brightgreen.svg)]()
 [![Export Formats](https://img.shields.io/badge/export-HTML%20%7C%201x%2F2x%2F3x%20PNG-orange.svg)]()
 
 > 🚀 **High-performance Token usage, Quota limit monitoring, Cost audit, Throughput telemetry, and Mobile Infographic Dashboard for Google Antigravity CLI (`agy`).**
@@ -217,8 +217,9 @@
 - **⚡ Concurrency & Generation Speed Telemetry (吞吐速率与并发分析)**:
   - 毫秒级揭示 Gemini 3.7 Flash 在长代码流式阶段达 600~840+ tok/s 的推测解码（Speculative Decoding）速率优势。
   - **Fleet Total TPS**（集群全局吞吐）vs **Avg Agent TPS**（单 Agent 生成速率）双线对比。
-- **🔍 Zero External Python Dependencies (零外部 Python 依赖)**:
-  - 直接以原生 Python 解析 `~/.gemini/antigravity-cli/conversations/*.db` SQLite 数据库中的 Protobuf 二进制流，不依赖任何第三方 Python 轮子。
+- **🔍 Local-First Runtime (本地优先运行时)**:
+  - 报告解析路径尽量使用 Python 标准库；采集器的加密传输使用受版本约束的
+    `cryptography` 依赖，依赖和制品摘要会随正式发布清单公开校验。
 - **💾 Full LocalStorage Persistence Matrix (4大本地配置持久化)**:
   - 自动持久化保存语言偏好（`agy_report_lang`）、数值单位（`agy_num_format`）、视图模式（`agy_view_mode`）与报告时区（`agy_timezone`）。
 

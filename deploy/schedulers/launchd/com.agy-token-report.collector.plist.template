@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agy-token-report.collector</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__COLLECTOR_EXECUTABLE__</string>
+    <string>run-tick</string>
+    <string>--config</string>
+    <string>__COLLECTOR_CONFIG__</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>__INTERVAL_SECONDS__</integer>
+  <key>StandardOutPath</key>
+  <string>__CONTROL_LOG_PATH__</string>
+  <key>StandardErrorPath</key>
+  <string>__CONTROL_LOG_PATH__</string>
+</dict>
+</plist>
